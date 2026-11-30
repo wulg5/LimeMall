@@ -49,7 +49,6 @@ const routes = [
   {
     path: '/admin',
     component: () => import('@/layout/index.vue'),
-    redirect: '/admin/dashboard',
     children: [
       { path: 'dashboard', component: () => import('@/views/dashboard/index.vue'), meta: { perm: "dashboard:view", title: '数据看板' } },
       { path: 'product/list', component: () => import('@/views/product/list.vue'), meta: { perm: "pms:product:list", title: '商品列表' } },
@@ -84,8 +83,39 @@ const router = createRouter({
   routes
 })
 
+function hasRoutePermission(route, userStore) {
+  const required = route.meta.perm
+  return !required || [].concat(required).some(perm => userStore.hasPerm(perm))
+}
+
+function resolveAdminPage(path) {
+  if (typeof path !== 'string' || !/^\/admin\//i.test(path)) return null
+  const target = router.resolve(path)
+  return target.matched[0]?.path === '/admin' && target.matched.length > 1 ? target : null
+}
+
+function firstAuthorizedMenu(menus, userStore) {
+  for (const menu of menus) {
+    if (menu.children?.length) {
+      const target = firstAuthorizedMenu(menu.children, userStore)
+      if (target) return target
+    } else {
+      const target = resolveAdminPage(menu.path)
+      if (target?.meta.perm && hasRoutePermission(target, userStore)) return target.fullPath
+    }
+  }
+  return null
+}
+
+function adminHome(userStore) {
+  if (hasRoutePermission(router.resolve('/admin/dashboard'), userStore)) return '/admin/dashboard'
+  return firstAuthorizedMenu(userStore.menus, userStore) || '/admin/system/profile'
+}
+
 router.beforeEach(async (to) => {
-  const brand = to.path.startsWith('/admin') ? '青柠商城后台' : '青柠商城'
+  const rootPath = to.matched[0]?.path
+  const isAdmin = rootPath === '/admin' || to.path.startsWith('/admin')
+  const brand = isAdmin || rootPath === '/admin/login' ? '青柠商城后台' : '青柠商城'
   document.title = to.meta.title ? to.meta.title + ' · ' + brand : brand
 
   // 商城前台：公开浏览，auth 页面要求会员登录
@@ -105,16 +135,16 @@ router.beforeEach(async (to) => {
   }
 
   // 管理后台登录页
-  if (to.path === '/admin/login') {
+  if (rootPath === '/admin/login') {
     const userStore = useUserStore()
     if (userStore.token && userStore.info) {
-      return { path: '/admin/dashboard' }
+      return { path: '/admin', query: to.query }
     }
     return true
   }
 
   // 管理后台业务页：要求管理员登录
-  if (to.path.startsWith('/admin')) {
+  if (isAdmin) {
     const userStore = useUserStore()
     if (!userStore.token) {
       return { path: '/admin/login', query: { redirect: to.fullPath } }
@@ -127,15 +157,14 @@ router.beforeEach(async (to) => {
         return { path: '/admin/login' }
       }
     }
-    // 路由级权限矩阵：直接输入 URL 越权访问会被拦截（服务端接口仍有 @PreAuthorize 兜底）
-    const required = to.meta.perm
-    if (required) {
-      const list = Array.isArray(required) ? required : [required]
-      const allowed = list.some((perm) => userStore.hasPerm(perm))
-      if (!allowed) {
-        ElMessage.warning('没有访问该页面的权限')
-        return to.path === '/admin/dashboard' ? '/shop' : { path: '/admin/dashboard' }
-      }
+    if (rootPath === '/admin' && to.matched.length === 1) {
+      const target = resolveAdminPage(to.query.redirect)
+      return target && hasRoutePermission(target, userStore) ? target.fullPath : adminHome(userStore)
+    }
+    // 路由权限与后台菜单权限共用同一份管理员信息。
+    if (!hasRoutePermission(to, userStore)) {
+      ElMessage.warning('没有访问该页面的权限')
+      return adminHome(userStore)
     }
     return true
   }

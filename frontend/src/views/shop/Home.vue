@@ -41,7 +41,7 @@
     <div v-if="homeError" class="home-feedback" role="alert">
       <span>首页商品加载失败，请重试。</span><el-button :loading="loading" @click="loadHome">重新加载</el-button>
     </div>
-    <el-skeleton v-else-if="loading" :rows="4" animated class="home-feedback" />
+    <el-skeleton v-else-if="loading || pricingExpired" :rows="4" animated class="home-feedback" />
 
     <section v-else class="section" aria-labelledby="offers-heading">
       <header class="section-head">
@@ -68,7 +68,7 @@
       <p v-else class="home-feedback">当前暂无优惠商品。</p>
     </section>
 
-    <section v-if="!loading && !homeError" class="section" aria-labelledby="hot-heading">
+    <section v-if="!loading && !homeError && !pricingExpired" class="section" aria-labelledby="hot-heading">
       <header class="section-head">
         <h2 id="hot-heading">热销商品</h2>
         <router-link class="section-link" to="/shop/products?sort=sales">查看热销 <el-icon><ArrowRight /></el-icon></router-link>
@@ -94,7 +94,7 @@
       </div>
     </section>
 
-    <section v-if="!loading && !homeError" class="section" aria-labelledby="new-heading">
+    <section v-if="!loading && !homeError && !pricingExpired" class="section" aria-labelledby="new-heading">
       <header class="section-head">
         <h2 id="new-heading">新品上架</h2>
         <router-link class="section-link" to="/shop/products">查看全部 <el-icon><ArrowRight /></el-icon></router-link>
@@ -158,6 +158,15 @@ const bannerAccent = computed(() => {
 const activeDeals = computed(() => flashSales.value
   .filter(flash => dayjs(flash.endTime).valueOf() > nowTs.value)
   .slice(0, 4))
+const nextPriceExpiry = computed(() => {
+  const endTimes = [
+    ...flashSales.value.map(flash => flash.endTime),
+    ...hotProducts.value.map(product => product.flashEndTime),
+    ...newProducts.value.map(product => product.flashEndTime)
+  ]
+  return Math.min(...endTimes.filter(Boolean).map(time => dayjs(time).valueOf()).filter(Number.isFinite))
+})
+const pricingExpired = computed(() => nowTs.value >= nextPriceExpiry.value)
 
 const dealItems = computed(() => {
   if (activeDeals.value.length) {
@@ -205,12 +214,10 @@ function discountOf(product) {
   return Math.max(0, Number(product.originalPrice || 0) - offerPrice(product)).toFixed(0)
 }
 
-async function loadHome() {
+async function loadPricing() {
   loading.value = true
   homeError.value = false
-  const [home, banner, notice, flash, coupons] = await Promise.allSettled([
-    getHome(), getBanners(), getNotices(), getFlashSales(), getExchangeCoupons()
-  ])
+  const [home, flash] = await Promise.allSettled([getHome(), getFlashSales()])
   if (home.status === 'fulfilled') {
     categories.value = home.value?.categories || []
     hotProducts.value = home.value?.hotProducts || []
@@ -218,19 +225,29 @@ async function loadHome() {
   } else {
     homeError.value = true
   }
+  flashSales.value = flash.status === 'fulfilled' ? flash.value || [] : []
+  nowTs.value = Date.now()
+  loading.value = false
+}
+
+async function loadHome() {
+  const [, banner, notice, coupons] = await Promise.allSettled([
+    loadPricing(), getBanners(), getNotices(), getExchangeCoupons()
+  ])
   if (banner.status === 'fulfilled') {
     banners.value = banner.value || []
     activeBanner.value = 0
   }
   if (notice.status === 'fulfilled') notices.value = (notice.value || []).map(item => item.content)
-  if (flash.status === 'fulfilled') flashSales.value = flash.value || []
   if (coupons.status === 'fulfilled') exchangeCoupons.value = coupons.value || []
-  loading.value = false
 }
 
 onMounted(() => {
   loadHome()
-  timer = window.setInterval(() => { nowTs.value = Date.now() }, 1000)
+  timer = window.setInterval(() => {
+    nowTs.value = Date.now()
+    if (pricingExpired.value && !loading.value && !homeError.value) loadPricing()
+  }, 1000)
 })
 onBeforeUnmount(() => window.clearInterval(timer))
 </script>

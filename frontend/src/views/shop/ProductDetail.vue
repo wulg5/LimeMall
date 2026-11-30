@@ -91,7 +91,8 @@
           综合评分 <b>{{ Number(detail.avgRating).toFixed(1) }}</b>
         </span>
       </div>
-      <template v-if="comments.length">
+      <load-state v-if="commentsLoading || commentsError" :loading="commentsLoading" :error="commentsError" @retry="loadComments" />
+      <template v-else-if="comments.length">
         <div v-for="comment in comments" :key="comment.id" class="comment-item">
           <div class="c-head">
             <el-avatar :size="26" src="/img/avatar.svg" />
@@ -102,14 +103,13 @@
           </div>
           <p class="c-content">{{ comment.content }}</p>
         </div>
-        <div v-if="commentTotal > commentPageSize" class="comments-pager">
-          <el-pagination background small layout="prev, pager, next" :total="commentTotal"
-                         v-model:current-page="commentPage" :page-size="commentPageSize"
-                         @current-change="loadComments" />
-        </div>
       </template>
-      <load-state v-else-if="commentsLoading || commentsError" :loading="commentsLoading" :error="commentsError" @retry="loadComments" />
       <el-empty v-else description="暂无评价，购买并确认收货后可发表评价" :image-size="80" />
+      <div v-if="commentTotal > commentPageSize" class="comments-pager">
+        <el-pagination background small layout="prev, pager, next" :total="commentTotal"
+                       v-model:current-page="commentPage" :page-size="commentPageSize"
+                       @current-change="loadComments" />
+      </div>
     </div>
   </div>
   <load-state v-else :loading="detailLoading" :error="detailError" @retry="detailRetry++" />
@@ -205,6 +205,12 @@ async function loadComments() {
       pageSize: commentPageSize
     })
     if (request === latestCommentRequest && id === route.params.id) {
+      const lastPage = Math.max(1, Math.ceil(data.total / commentPageSize))
+      if (commentPage.value > lastPage) {
+        commentPage.value = lastPage
+        await loadComments()
+        return
+      }
       comments.value = data.records
       commentTotal.value = data.total
     }

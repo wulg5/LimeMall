@@ -71,13 +71,14 @@
       </el-descriptions>
       <el-form label-width="88px">
         <el-form-item label="审核备注">
-          <el-input v-model="handleNote" type="textarea" :rows="3" placeholder="选填，将展示给会员" />
+          <el-input v-model="handleNote" type="textarea" :rows="3" maxlength="255" show-word-limit
+                    :count-graphemes="value => [...value].length" placeholder="选填，将展示给会员" />
         </el-form-item>
       </el-form>
       <template #footer>
         <el-button @click="handleVisible = false">取消</el-button>
         <el-button type="danger" :loading="saving" @click="submitHandle(false)">拒 绝</el-button>
-        <el-button type="primary" :loading="saving" @click="submitHandle(true)">通过并退款</el-button>
+        <el-button type="primary" :loading="saving" @click="submitHandle(true)">审核通过</el-button>
       </template>
     </el-dialog>
   </div>
@@ -185,7 +186,7 @@ async function submitHandle(approve) {
   try {
     await ElMessageBox.confirm(
       approve
-        ? '已收货订单须先确认退货入库，退款完成后将关闭订单并回补库存。确定通过申请吗？'
+        ? '已收货订单将在确认退货入库后提交退款，其余订单在审核通过后提交退款。确定通过申请吗？'
         : '确定拒绝该退款申请吗？',
       '审核确认',
       { type: approve ? 'warning' : 'info' }

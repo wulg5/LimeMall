@@ -77,6 +77,17 @@
           <el-descriptions-item v-if="detail.deliveryTime" label="发货时间">{{ detail.deliveryTime }}</el-descriptions-item>
           <el-descriptions-item label="订单金额">{{ money(detail.payAmount) }}</el-descriptions-item>
         </el-descriptions>
+        <el-descriptions v-if="detail.returnApply" title="退款申请" :column="1" border class="refund-detail">
+          <el-descriptions-item label="退款状态">
+            <el-tag :type="RETURN_STATUS[detail.returnApply.status]?.type">
+              {{ RETURN_STATUS[detail.returnApply.status]?.text || '未知状态' }}
+            </el-tag>
+          </el-descriptions-item>
+          <el-descriptions-item label="退款金额">{{ money(detail.returnApply.amount) }}</el-descriptions-item>
+          <el-descriptions-item label="退款原因">{{ detail.returnApply.reason }}</el-descriptions-item>
+          <el-descriptions-item v-if="detail.returnApply.description" label="问题描述">{{ detail.returnApply.description }}</el-descriptions-item>
+          <el-descriptions-item v-if="detail.returnApply.handleNote" label="审核备注">{{ detail.returnApply.handleNote }}</el-descriptions-item>
+        </el-descriptions>
         <el-table :data="detail.items" size="small" class="detail-items">
           <el-table-column prop="productName" label="商品" min-width="125" />
           <el-table-column label="规格" min-width="100">
@@ -271,11 +282,16 @@ async function openRefund(order) {
       : '请填写退款原因（如：商品与描述不符 / 尺码不合适）'
     const { value } = await ElMessageBox.prompt(prompt, '申请退款', {
       inputPlaceholder: '请输入退款原因',
-      inputValidator: (val) => (val && val.trim().length >= 2 ? true : '退款原因至少 2 个字'),
+      inputValidator: (value) => {
+        const length = [...(value?.trim() ?? '')].length
+        if (length < 2) return '退款原因至少 2 个字'
+        if (length > 255) return '退款原因不能超过 255 个字符'
+        return true
+      },
       confirmButtonText: '提交申请',
       cancelButtonText: '取消'
     })
-    reason = value
+    reason = value.trim()
   } catch (e) {
     return
   }
@@ -448,8 +464,13 @@ async function submitReview() {
   padding: 0 4px;
 }
 
-.detail-items {
+.detail-items, .refund-detail {
   margin-top: 16px;
+}
+
+.refund-detail :deep(.el-descriptions__content) {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
 }
 
 .review-item {

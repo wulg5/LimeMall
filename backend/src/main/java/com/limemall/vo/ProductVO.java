@@ -54,6 +54,7 @@ public class ProductVO {
     /** 当最低价规格参与秒杀时，附带该规格的秒杀价和常规价。 */
     private BigDecimal flashPrice;
     private BigDecimal flashOriginalPrice;
+    private LocalDateTime flashEndTime;
 
     private LocalDateTime createTime;
 

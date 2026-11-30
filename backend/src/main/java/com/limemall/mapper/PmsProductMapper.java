@@ -25,11 +25,11 @@ public interface PmsProductMapper extends BaseMapper<PmsProduct> {
     @Select("""
             <script>
             SELECT p.*, COALESCE(priced.display_price, p.price) AS display_price,
-                   priced.flash_price,
+                   priced.flash_price, priced.flash_end_time,
                    CASE WHEN priced.flash_price IS NOT NULL THEN priced.regular_price END AS flash_original_price
             FROM pms_product p
             LEFT JOIN (
-                SELECT s.product_id, s.price AS regular_price, f.flash_price,
+                SELECT s.product_id, s.price AS regular_price, f.flash_price, f.end_time AS flash_end_time,
                        COALESCE(f.flash_price, s.price) AS display_price,
                        ROW_NUMBER() OVER (PARTITION BY s.product_id
                            ORDER BY COALESCE(f.flash_price, s.price), f.flash_price IS NULL, s.id) AS price_rank

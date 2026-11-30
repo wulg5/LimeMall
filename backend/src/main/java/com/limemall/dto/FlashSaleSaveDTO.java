@@ -24,6 +24,8 @@ public class FlashSaleSaveDTO {
     @NotNull(message = "请选择SKU")
     private Long skuId;
 
+    private Long productId;
+
     @NotNull(message = "请填写秒杀价")
     @DecimalMin(value = "0.01", message = "秒杀价必须大于 0")
     private BigDecimal flashPrice;

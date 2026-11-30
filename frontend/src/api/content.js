@@ -38,6 +38,14 @@ export function flashPage(params) {
   return request.get('/admin/flash-sales', { params })
 }
 
+export function flashProductPage(params) {
+  return request.get('/admin/flash-sales/products', { params })
+}
+
+export function flashProductSkus(productId) {
+  return request.get(`/admin/flash-sales/products/${productId}/skus`)
+}
+
 export function flashCreate(data) {
   return request.post('/admin/flash-sales', data)
 }

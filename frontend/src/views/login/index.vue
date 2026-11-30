@@ -80,7 +80,7 @@ async function handleLogin() {
     await userStore.login(form)
     await userStore.fetchInfo()
     ElMessage.success('登录成功，欢迎回来')
-    router.push(route.query.redirect || '/admin/dashboard')
+    router.push({ path: '/admin', query: { redirect: route.query.redirect } })
   } catch (e) {
     // 连续失败 2 次后服务端要求验证码：展示并刷新验证码
     if ((e?.message || '').includes('验证码')) {

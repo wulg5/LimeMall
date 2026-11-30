@@ -2,7 +2,7 @@
   <div class="admin-layout">
     <a href="#admin-content" class="skip-link">跳到工作区</a>
     <nav class="admin-sidebar" aria-label="管理后台导航">
-      <router-link to="/admin/dashboard" class="brand-lockup">
+      <router-link to="/admin" class="brand-lockup">
         <span class="brand-mark" aria-hidden="true"><el-icon><Orange /></el-icon></span>
         <span><strong>青柠商城</strong><small>管理后台</small></span>
       </router-link>

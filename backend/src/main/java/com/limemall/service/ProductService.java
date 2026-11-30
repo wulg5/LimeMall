@@ -243,6 +243,7 @@ public class ProductService {
         if (hasRestorableSku(changedSpecs)) {
             throw new BusinessException("有未完结订单或可退货订单引用该规格，暂时无法修改规格属性");
         }
+        flashSaleService.disableForSkus(removedIds);
         removedIds.forEach(skuMapper::deleteById);
         for (SkuItemDTO skuDto : dto.getSkus()) {
             if (skuDto.getId() == null) {
@@ -310,6 +311,7 @@ public class ProductService {
                         .select(PmsSku::getId).eq(PmsSku::getProductId, id))
                 .stream().map(PmsSku::getId).toList();
         requireRemovableSkus(skuIds);
+        flashSaleService.disableForSkus(skuIds);
         productMapper.deleteById(id);
         skuMapper.delete(new LambdaQueryWrapper<PmsSku>().eq(PmsSku::getProductId, id));
     }

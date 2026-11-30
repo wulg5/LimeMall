@@ -15,7 +15,8 @@
 
         <div v-for="item in cartStore.items" :key="item.skuId" class="cart-row">
           <el-checkbox :aria-label="'选择 ' + item.name" :model-value="item.checked" @change="(value) => cartStore.toggle(item.skuId, value)" />
-          <router-link class="col-product product-info" :to="'/shop/product/' + item.productId">
+          <router-link class="col-product product-info"
+                       :to="{ path: '/shop/product/' + item.productId, query: { skuId: item.skuId } }">
             <product-image :src="item.pic" alt="" />
             <div>
               <div class="name">{{ item.name }}</div>

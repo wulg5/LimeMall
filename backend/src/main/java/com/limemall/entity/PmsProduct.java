@@ -53,6 +53,9 @@ public class PmsProduct {
     @TableField(exist = false)
     private BigDecimal flashOriginalPrice;
 
+    @TableField(exist = false)
+    private LocalDateTime flashEndTime;
+
     /** 划线原价 */
     private BigDecimal originalPrice;
 

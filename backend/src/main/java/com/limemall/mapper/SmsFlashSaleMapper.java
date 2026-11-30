@@ -1,6 +1,7 @@
 package com.limemall.mapper;
 
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
+import com.baomidou.mybatisplus.core.metadata.IPage;
 import com.limemall.entity.SmsFlashSale;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
@@ -15,6 +16,15 @@ import java.util.List;
  */
 @Mapper
 public interface SmsFlashSaleMapper extends BaseMapper<SmsFlashSale> {
+
+    @Select("""
+            SELECT f.*, p.id AS product_id, p.name AS product_name
+            FROM sms_flash_sale f
+            LEFT JOIN pms_sku s ON s.id = f.sku_id
+            LEFT JOIN pms_product p ON p.id = s.product_id AND p.delete_status = 0
+            ORDER BY f.id DESC
+            """)
+    IPage<SmsFlashSale> selectAdminPage(IPage<SmsFlashSale> page);
 
     @Select("""
             <script>
