@@ -11,19 +11,17 @@
       <el-tab-pane label="已关闭" name="4" />
     </el-tabs>
 
-    <div v-if="list.length" class="order-list">
+    <div v-if="list.length && !listError" class="order-list">
       <div v-for="order in list" :key="order.id" class="order-card">
         <div class="order-header">
           <span class="order-sn">{{ order.orderSn }}</span>
           <span class="order-time">{{ order.createTime }}</span>
-          <el-tag :type="ORDER_STATUS[order.status]?.type" class="order-status">
-            {{ ORDER_STATUS[order.status]?.text }}
-          </el-tag>
+          <span class="order-status" :class="'order-status-' + order.status">{{ ORDER_STATUS[order.status]?.text || '未知状态' }}</span>
         </div>
 
         <div class="order-items">
           <div class="order-item">
-            <img :src="order.firstItemPic || '/img/logo.svg'" alt="" />
+            <product-image :src="order.firstItemPic" alt="" />
             <div class="item-name">{{ order.firstItemName }}</div>
             <span class="item-count">共 {{ order.itemCount }} 件</span>
           </div>
@@ -31,19 +29,22 @@
 
         <div class="order-footer">
           <div class="amount-info">
-            实付金额：<b>{{ money(order.payAmount) }}</b>
+            {{ order.payTime ? '实付金额' : '应付金额' }}：<b>{{ money(order.payAmount) }}</b>
             <span v-if="order.status === 0" class="pay-tip">{{ remainText(order) }}</span>
           </div>
           <div class="order-actions">
+            <el-tag v-if="order.refundStatus != null" :type="RETURN_STATUS[order.refundStatus]?.type">
+              {{ RETURN_STATUS[order.refundStatus]?.text }}
+            </el-tag>
             <el-button size="small" @click="openDetail(order)">订单详情</el-button>
             <template v-if="order.status === 0">
-              <el-button size="small" type="primary" @click="handlePay(order)">去支付</el-button>
+              <el-button size="small" type="primary" @click="handlePay(order)">{{ Number(order.payAmount) > 0 ? '去支付' : '确认免支付订单' }}</el-button>
               <el-button size="small" @click="handleCancel(order)">取消订单</el-button>
             </template>
-            <template v-if="order.status === 1 || order.status === 2">
+            <template v-if="canApplyRefund(order)">
               <el-button size="small" type="warning" plain @click="openRefund(order)">申请退款</el-button>
             </template>
-            <template v-if="order.status === 2">
+            <template v-if="order.status === 2 && !isRefundActive(order.refundStatus)">
               <el-button size="small" type="primary" @click="handleReceive(order)">确认收货</el-button>
             </template>
             <template v-if="order.status === 3 && !order.commented">
@@ -59,14 +60,53 @@
                        v-model:current-page="pageNum" :page-size="pageSize" @current-change="load" />
       </div>
     </div>
+    <load-state v-else-if="loadingOrders || listError" :loading="loadingOrders" :error="listError" @retry="load" />
     <el-empty v-else description="暂无相关订单" />
+
+    <el-dialog v-model="detailVisible" title="订单详情" width="min(680px, 92vw)">
+      <el-skeleton v-if="detailLoading" :rows="5" animated />
+      <template v-else-if="detail">
+        <el-descriptions :column="1" border>
+          <el-descriptions-item label="订单号">{{ detail.orderSn }}</el-descriptions-item>
+          <el-descriptions-item label="状态">{{ ORDER_STATUS[detail.status]?.text }}</el-descriptions-item>
+          <el-descriptions-item label="下单时间">{{ detail.createTime }}</el-descriptions-item>
+          <el-descriptions-item label="收货人">{{ detail.receiverName }} {{ detail.receiverPhone }}</el-descriptions-item>
+          <el-descriptions-item label="收货地址">{{ detail.receiverAddress }}</el-descriptions-item>
+          <el-descriptions-item v-if="detail.logisticsCompany" label="物流公司">{{ detail.logisticsCompany }}</el-descriptions-item>
+          <el-descriptions-item v-if="detail.logisticsSn" label="运单号">{{ detail.logisticsSn }}</el-descriptions-item>
+          <el-descriptions-item v-if="detail.deliveryTime" label="发货时间">{{ detail.deliveryTime }}</el-descriptions-item>
+          <el-descriptions-item label="订单金额">{{ money(detail.payAmount) }}</el-descriptions-item>
+        </el-descriptions>
+        <el-descriptions v-if="detail.returnApply" title="退款申请" :column="1" border class="refund-detail">
+          <el-descriptions-item label="退款状态">
+            <el-tag :type="RETURN_STATUS[detail.returnApply.status]?.type">
+              {{ RETURN_STATUS[detail.returnApply.status]?.text || '未知状态' }}
+            </el-tag>
+          </el-descriptions-item>
+          <el-descriptions-item label="退款金额">{{ money(detail.returnApply.amount) }}</el-descriptions-item>
+          <el-descriptions-item label="退款原因">{{ detail.returnApply.reason }}</el-descriptions-item>
+          <el-descriptions-item v-if="detail.returnApply.description" label="问题描述">{{ detail.returnApply.description }}</el-descriptions-item>
+          <el-descriptions-item v-if="detail.returnApply.handleNote" label="审核备注">{{ detail.returnApply.handleNote }}</el-descriptions-item>
+        </el-descriptions>
+        <el-table :data="detail.items" size="small" class="detail-items">
+          <el-table-column prop="productName" label="商品" min-width="125" />
+          <el-table-column label="规格" min-width="100">
+            <template #default="{ row }">{{ specsToText(row.skuSpecs) || '—' }}</template>
+          </el-table-column>
+          <el-table-column prop="quantity" label="数量" width="65" />
+          <el-table-column label="小计" width="92">
+            <template #default="{ row }">{{ money(row.itemAmount) }}</template>
+          </el-table-column>
+        </el-table>
+      </template>
+    </el-dialog>
 
     <!-- 评价弹窗 -->
     <el-dialog v-model="reviewVisible" title="评价商品" width="560px" destroy-on-close>
       <div class="review-list">
         <div v-for="item in reviewItems" :key="item.productId" class="review-item">
           <div class="review-goods">
-            <img :src="item.pic || '/img/logo.svg'" alt="" />
+            <product-image :src="item.pic" alt="" />
             <span class="review-name">{{ item.productName }}</span>
             <el-rate v-model="item.rating" />
           </div>
@@ -83,26 +123,34 @@
 </template>
 
 <script setup>
+import LoadState from '@/components/LoadState.vue'
+import ProductImage from '@/components/ProductImage.vue'
 import { onBeforeUnmount, onMounted, ref } from 'vue'
-import dayjs from 'dayjs'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   cancelOrder, getMyOrderDetail, getMyOrders, payOrder, receiveOrder, refundOrder, submitComments
 } from '@/api/portal'
-import { money, ORDER_STATUS } from '@/utils/format'
+import { isRefundActive, money, ORDER_STATUS, RETURN_STATUS, specsToText } from '@/utils/format'
+import { createServerClock } from '@/utils/serverClock'
 
-/** 与后端 limemall.order.pay-timeout-minutes 保持一致（默认 30 分钟） */
-const PAY_TIMEOUT_MINUTES = 30
 
 const activeTab = ref('all')
 const list = ref([])
 const total = ref(0)
 const pageNum = ref(1)
 const pageSize = ref(5)
+const detailVisible = ref(false)
+const detailLoading = ref(false)
+const detail = ref(null)
+let latestDetailRequest = 0
 
-const nowTs = ref(Date.now())
+const clock = createServerClock()
+const nowTs = ref(clock.now())
 let tickTimer = null
-let expireRefreshScheduled = false
+let lastPendingRefresh = Date.now()
+const loadingOrders = ref(true)
+const listError = ref(false)
+let latestListRequest = 0
 
 onMounted(() => {
   load()
@@ -114,22 +162,19 @@ onBeforeUnmount(() => {
 })
 
 function tick() {
-  nowTs.value = Date.now()
-  // 出现超时的待付款订单：等后端定时任务关单后自动刷新一次列表
-  if (!expireRefreshScheduled) {
-    const expired = list.value.some((order) => order.status === 0
-      && dayjs(order.createTime).add(PAY_TIMEOUT_MINUTES, 'minute').valueOf() <= nowTs.value)
-    if (expired) {
-      expireRefreshScheduled = true
-      setTimeout(() => load(), 65_000)
-    }
+  nowTs.value = clock.now()
+  const tickTime = Date.now()
+  if (document.hidden || loadingOrders.value || tickTime - lastPendingRefresh < 5_000) return
+  if (list.value.some(order => order.status === 0)) {
+    lastPendingRefresh = tickTime
+    load().catch(() => {})
   }
 }
 
 /** 待付款订单剩余支付时间文案 */
 function remainText(order) {
-  const deadline = dayjs(order.createTime).add(PAY_TIMEOUT_MINUTES, 'minute')
-  const remain = deadline.valueOf() - nowTs.value
+  if (!order.paymentDeadlineEpochMs) return ''
+  const remain = order.paymentDeadlineEpochMs - nowTs.value
   if (remain <= 0) {
     return '已超时，系统即将自动关闭订单'
   }
@@ -138,14 +183,38 @@ function remainText(order) {
   return `剩余支付时间 ${minutes}:${String(seconds).padStart(2, '0')}，超时自动取消`
 }
 
+function canApplyRefund(order) {
+  if (isRefundActive(order.refundStatus)) return false
+  if (order.status === 1 || order.status === 2) return true
+  return order.status === 3 && order.returnDeadlineEpochMs > nowTs.value
+}
+
 async function load() {
-  const data = await getMyOrders({
-    pageNum: pageNum.value,
-    pageSize: pageSize.value,
-    status: activeTab.value === 'all' ? undefined : Number(activeTab.value)
-  })
-  list.value = data.records
-  total.value = data.total
+  const request = ++latestListRequest
+  loadingOrders.value = true
+  listError.value = false
+  try {
+    const data = await getMyOrders({
+      pageNum: pageNum.value,
+      pageSize: pageSize.value,
+      status: activeTab.value === 'all' ? undefined : Number(activeTab.value)
+    })
+    if (request !== latestListRequest) return
+    clock.sync(data.records[0]?.serverTimeEpochMs)
+    nowTs.value = clock.now()
+    const lastPage = Math.max(1, Math.ceil(data.total / pageSize.value))
+    if (pageNum.value > lastPage) {
+      pageNum.value = lastPage
+      await load()
+      return
+    }
+    list.value = data.records
+    total.value = data.total
+  } catch {
+    if (request === latestListRequest) listError.value = true
+  } finally {
+    if (request === latestListRequest) loadingOrders.value = false
+  }
 }
 
 function handleTabChange() {
@@ -153,28 +222,37 @@ function handleTabChange() {
   load()
 }
 
-function openDetail(order) {
-  ElMessageBox.alert(
-    `<div style="line-height:1.9">
-      订单号：${order.orderSn}<br/>
-      下单时间：${order.createTime}<br/>
-      收货人：${order.receiverName} ${order.receiverPhone}
-    </div>`,
-    '订单信息',
-    { dangerouslyUseHTMLString: true, confirmButtonText: '知道了' }
-  )
+async function openDetail(order) {
+  const request = ++latestDetailRequest
+  detailVisible.value = true
+  detailLoading.value = true
+  detail.value = null
+  try {
+    const result = await getMyOrderDetail(order.id)
+    if (request === latestDetailRequest) detail.value = result
+  } catch {
+    if (request === latestDetailRequest) detailVisible.value = false
+  } finally {
+    if (request === latestDetailRequest) detailLoading.value = false
+  }
 }
 
 async function handlePay(order) {
   try {
-    await ElMessageBox.confirm(`确认支付 ${money(order.payAmount)} 吗？`, '订单支付', { type: 'info' })
+    const prompt = Number(order.payAmount) === 0
+      ? '本单无需支付，确认后进入待发货。'
+      : `确认支付 ${money(order.payAmount)} 吗？`
+    await ElMessageBox.confirm(prompt, '订单支付', { type: 'info' })
   } catch (e) {
     return // 用户取消
   }
   // 失败（如"支付功能尚未配置"）由全局拦截器提示；成功则跳转支付宝收银台
   try {
     const result = await payOrder(order.id)
-    if (result && result.payUrl) {
+    if (result?.paid) {
+      ElMessage.success('订单已确认，请等待发货')
+      await load()
+    } else if (result?.payUrl) {
       ElMessage.success('正在跳转支付宝收银台...')
       window.location.href = result.payUrl
     }
@@ -208,13 +286,21 @@ async function handleReceive(order) {
 async function openRefund(order) {
   let reason = ''
   try {
-    const { value } = await ElMessageBox.prompt('请填写退款原因（如：商品与描述不符 / 尺码不合适）', '申请退款', {
+    const prompt = order.status === 3
+      ? '请填写退款原因。审核通过后，商家确认退货入库再提交退款。'
+      : '请填写退款原因（如：商品与描述不符 / 尺码不合适）'
+    const { value } = await ElMessageBox.prompt(prompt, '申请退款', {
       inputPlaceholder: '请输入退款原因',
-      inputValidator: (val) => (val && val.trim().length >= 2 ? true : '退款原因至少 2 个字'),
+      inputValidator: (value) => {
+        const length = [...(value?.trim() ?? '')].length
+        if (length < 2) return '退款原因至少 2 个字'
+        if (length > 255) return '退款原因不能超过 255 个字符'
+        return true
+      },
       confirmButtonText: '提交申请',
       cancelButtonText: '取消'
     })
-    reason = value
+    reason = value.trim()
   } catch (e) {
     return
   }
@@ -231,8 +317,15 @@ const reviewItems = ref([])
 
 async function openReview(order) {
   const detail = await getMyOrderDetail(order.id)
+  const reviewed = new Set(detail.reviewedProductIds || [])
+  const products = new Map((detail.items || []).map(item => [item.productId, item]))
+  const remaining = [...products.values()].filter(item => !reviewed.has(item.productId))
+  if (!remaining.length) {
+    await load()
+    return
+  }
   reviewOrder.value = order
-  reviewItems.value = (detail.items || []).map((item) => ({
+  reviewItems.value = remaining.map((item) => ({
     productId: item.productId,
     productName: item.productName,
     pic: item.productPic,
@@ -380,6 +473,15 @@ async function submitReview() {
   padding: 0 4px;
 }
 
+.detail-items, .refund-detail {
+  margin-top: 16px;
+}
+
+.refund-detail :deep(.el-descriptions__content) {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
 .review-item {
   border: 1px solid #f1f5f3;
   border-radius: 10px;
@@ -409,4 +511,21 @@ async function submitReview() {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+.order-header, .order-footer, .order-actions { flex-wrap: wrap; }
+.order-actions .el-button { margin-left: 0; }
+.order-item { min-width: 0; }
+.item-name { overflow-wrap: anywhere; }
+@media (max-width: 620px) {
+  .order-card { padding: 12px; }
+  .order-header, .order-footer { padding-inline: 0; gap: 8px; }
+  .order-footer { align-items: flex-start; }
+  .order-actions { justify-content: flex-start; width: 100%; gap: 6px; }
+}
+
+.order-status { align-self: start; border-radius: 5px; padding: 3px 7px; color: var(--muted); background: #edf1ee; font-size: 12px; font-weight: 700; white-space: nowrap; }
+.order-status-1 { background: #f8ecda; color: #87500f; }
+.order-status-2 { background: #e8eff5; color: #395b77; }
+.order-status-3 { background: #e5f1e5; color: #286247; }
+.order-status-4 { background: #f8ebe5; color: var(--price); }
 </style>

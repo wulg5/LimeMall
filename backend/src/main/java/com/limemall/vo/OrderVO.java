@@ -1,5 +1,7 @@
 package com.limemall.vo;
 
+import com.limemall.common.BusinessTime;
+
 import lombok.Data;
 
 import java.math.BigDecimal;
@@ -29,6 +31,19 @@ public class OrderVO {
 
     /** 状态：0待付款 1待发货 2已发货 3已完成 4已关闭 */
     private Integer status;
+    private Integer refundStatus;
+    private LocalDateTime paymentDeadline;
+    private LocalDateTime returnDeadline;
+    private LocalDateTime payTime;
+    private long serverTimeEpochMs;
+
+    public Long getPaymentDeadlineEpochMs() {
+        return BusinessTime.toEpochMillis(paymentDeadline);
+    }
+
+    public Long getReturnDeadlineEpochMs() {
+        return BusinessTime.toEpochMillis(returnDeadline);
+    }
 
     /** 商品件数 */
     private Integer itemCount;

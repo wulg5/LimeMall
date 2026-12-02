@@ -7,6 +7,7 @@ import com.limemall.common.BusinessException;
 import com.limemall.common.PageResult;
 import com.limemall.dto.DeliverDTO;
 import com.limemall.dto.OrderCreateDTO;
+import com.limemall.dto.OrderQuoteDTO;
 import com.limemall.entity.OmsOrder;
 import com.limemall.entity.OmsOrderItem;
 import com.limemall.entity.OmsOrderReturn;
@@ -27,11 +28,14 @@ import com.limemall.mapper.SmsCouponMapper;
 import com.limemall.mapper.SmsCouponMemberMapper;
 import com.limemall.mapper.UmsMemberMapper;
 import com.limemall.vo.OrderDetailVO;
+import com.limemall.vo.OrderQuoteVO;
 import com.limemall.vo.OrderVO;
 import com.limemall.util.MemberLevels;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.BeanUtils;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
 
@@ -56,7 +60,7 @@ import java.util.stream.Collectors;
  * - 管理员端：分页查询、详情、发货、关闭订单；
  * - 商城前台：下单（库存条件扣减防超卖 + 优惠券核销）、发起支付宝支付、取消、确认收货、我的订单。
  *
- * 订单状态机：0待付款 → 1待发货 → 2已发货 → 3已完成；0/1 → 4已关闭。
+ * 订单状态机：0待付款 → 1待发货 → 2已发货 → 3已完成；未付款关单或已退款后进入 4已关闭。
  * 关闭/退款时在同一事务内回补 SKU/SPU 库存、回退销量并恢复优惠券。
  */
 @Service
@@ -68,6 +72,7 @@ public class OrderService {
     public static final int STATUS_SHIPPED = 2;
     public static final int STATUS_COMPLETED = 3;
     public static final int STATUS_CLOSED = 4;
+    static final int RETURN_DAYS = 7;
 
     /** 包邮门槛 */
     private static final BigDecimal FREE_FREIGHT_THRESHOLD = new BigDecimal("99");
@@ -86,6 +91,9 @@ public class OrderService {
     private final FlashSaleService flashSaleService;
     private final PointsLedgerService pointsLedgerService;
     private final AlipayService alipayService;
+
+    @Value("${limemall.order.pay-timeout-minutes:30}")
+    private int payTimeoutMinutes;
 
     // ==================================================================
     // 管理员端
@@ -120,7 +128,8 @@ public class OrderService {
      */
     @Transactional
     public void deliver(Long id, DeliverDTO dto) {
-        OmsOrder order = getOrder(id);
+        OmsOrder order = lockOrder(id);
+        requireNoActiveRefund(id);
         if (order.getStatus() != STATUS_UNSHIPPED) {
             throw new BusinessException("当前订单状态不允许发货（仅待发货订单可发货）");
         }
@@ -137,23 +146,15 @@ public class OrderService {
     }
 
     /**
-     * 关闭订单（管理员）：仅「待付款/待发货」可关闭，回补库存与优惠券。
+     * 关闭未付款订单。付款以后的关闭由退款流程处理。
      */
     @Transactional
     public void close(Long id) {
-        OmsOrder order = getOrder(id);
-        if (order.getStatus() != STATUS_UNPAID && order.getStatus() != STATUS_UNSHIPPED) {
-            throw new BusinessException("当前订单状态不允许关闭（仅待付款/待发货订单可关闭）");
+        OmsOrder order = lockOrder(id);
+        if (order.getStatus() != STATUS_UNPAID) {
+            throw new BusinessException("仅待付款订单可以关闭，已付款订单请通过退款流程处理");
         }
-        restoreStockAndCoupon(order);
-        int affected = orderMapper.update(null, new LambdaUpdateWrapper<OmsOrder>()
-                .set(OmsOrder::getStatus, STATUS_CLOSED)
-                .set(OmsOrder::getCloseTime, LocalDateTime.now())
-                .eq(OmsOrder::getId, id)
-                .in(OmsOrder::getStatus, STATUS_UNPAID, STATUS_UNSHIPPED));
-        if (affected == 0) {
-            throw new BusinessException("订单状态已变更，请刷新后重试");
-        }
+        closeOrder(order);
     }
 
     /**
@@ -163,6 +164,7 @@ public class OrderService {
         return orderMapper.selectList(new LambdaQueryWrapper<OmsOrder>()
                         .select(OmsOrder::getId)
                         .eq(OmsOrder::getStatus, STATUS_UNPAID)
+                        .isNull(OmsOrder::getPaymentCheckTime)
                         .le(OmsOrder::getCreateTime, LocalDateTime.now().minusMinutes(timeoutMinutes))
                         .last("LIMIT 100"))
                 .stream().map(OmsOrder::getId).toList();
@@ -175,20 +177,15 @@ public class OrderService {
      */
     @Transactional
     public boolean closeExpiredOrder(Long orderId, int timeoutMinutes) {
-        OmsOrder order = orderMapper.selectById(orderId);
-        if (order == null || order.getStatus() != STATUS_UNPAID) {
+        OmsOrder order = orderMapper.lockById(orderId);
+        if (order == null || order.getStatus() != STATUS_UNPAID || order.getPaymentCheckTime() != null) {
             return false;
         }
         if (order.getCreateTime().isAfter(LocalDateTime.now().minusMinutes(timeoutMinutes))) {
             return false;
         }
-        restoreStockAndCoupon(order);
-        int affected = orderMapper.update(null, new LambdaUpdateWrapper<OmsOrder>()
-                .set(OmsOrder::getStatus, STATUS_CLOSED)
-                .set(OmsOrder::getCloseTime, LocalDateTime.now())
-                .eq(OmsOrder::getId, orderId)
-                .eq(OmsOrder::getStatus, STATUS_UNPAID));
-        return affected == 1;
+        closeOrder(order);
+        return true;
     }
 
     // ==================================================================
@@ -204,17 +201,123 @@ public class OrderService {
      * 3. 校验并核销优惠券（归属、状态、有效期、门槛）；
      * 4. 生成订单与明细快照，返回订单详情。
      */
-    @Transactional
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public OrderDetailVO createOrder(Long memberId, OrderCreateDTO dto) {
-        // 合并相同 SKU 的数量
-        Map<Long, Integer> quantities = new LinkedHashMap<>();
-        for (OrderCreateDTO.Item item : dto.getItems()) {
-            quantities.merge(item.getSkuId(), item.getQuantity(), Integer::sum);
+        UmsMember buyer = memberMapper.lockById(memberId);
+        OmsOrder previous = findCheckoutOrder(memberId, dto.getCheckoutRequestId());
+        if (previous != null) {
+            return toDetailVO(previous);
         }
-
+        Map<Long, Integer> quantities = mergeQuantities(dto.getItems());
+        // 商品写入使用相同的加锁顺序，防止下单时删除规格。
+        List<PmsSku> skus = skuMapper.selectBatchIds(quantities.keySet());
+        skus.stream().map(PmsSku::getProductId).distinct().sorted().forEach(productMapper::lockById);
         // 解析生效中的秒杀价（服务端权威价格，覆盖 SKU 常规售价）
         Map<Long, SmsFlashSale> flashMap = flashSaleService.activeSkuMap(quantities.keySet());
 
+        requireWithinFlashLimit(memberId, quantities, flashMap);
+
+        List<OmsOrderItem> items = priceItems(quantities, flashMap);
+        Map<Long, BigDecimal> currentPrices = items.stream()
+                .collect(Collectors.toMap(OmsOrderItem::getSkuId, OmsOrderItem::getPrice));
+        for (OrderCreateDTO.Item requested : dto.getItems()) {
+            if (requested.getExpectedUnitPrice() != null
+                    && requested.getExpectedUnitPrice().compareTo(currentPrices.get(requested.getSkuId())) != 0) {
+                throw new BusinessException("商品单价已变化，请核对后再提交");
+            }
+        }
+        Pricing pricing = calculatePrice(buyer, dto.getCouponMemberId(), items);
+        OrderQuoteVO quote = pricing.quote();
+        if (dto.getExpectedPayAmount() != null && dto.getExpectedPayAmount().compareTo(quote.payAmount()) != 0) {
+            throw new BusinessException("结算金额已变化，请核对金额后再提交");
+        }
+
+        for (OmsOrderItem item : items) {
+            int quantity = item.getQuantity();
+            // 条件扣减：stock >= quantity 才执行，杜绝超卖
+            int affected = skuMapper.update(null, new LambdaUpdateWrapper<PmsSku>()
+                    .setSql("stock = stock - " + quantity)
+                    .eq(PmsSku::getId, item.getSkuId())
+                    .ge(PmsSku::getStock, quantity));
+            if (affected == 0) {
+                throw new BusinessException("「" + item.getProductName() + "」库存不足");
+            }
+            productMapper.update(null, new LambdaUpdateWrapper<PmsProduct>()
+                    .setSql("stock = GREATEST(stock - " + quantity + ", 0)")
+                    .eq(PmsProduct::getId, item.getProductId()));
+        }
+
+        OmsOrder order = new OmsOrder();
+        order.setOrderSn(generateOrderSn());
+        order.setMemberId(memberId);
+        order.setCheckoutRequestId(dto.getCheckoutRequestId());
+        order.setTotalAmount(quote.totalAmount());
+        order.setCouponAmount(quote.couponAmount());
+        order.setFreightAmount(quote.freightAmount());
+        order.setPayAmount(quote.payAmount());
+        order.setCouponId(pricing.coupon() == null ? null : pricing.coupon().getId());
+        order.setStatus(STATUS_UNPAID);
+        order.setReceiverName(dto.getReceiverName());
+        order.setReceiverPhone(dto.getReceiverPhone());
+        order.setReceiverAddress(dto.getReceiverAddress());
+        order.setNote(dto.getNote());
+        orderMapper.insert(order);
+
+        for (OmsOrderItem item : items) {
+            item.setOrderId(order.getId());
+            itemMapper.insert(item);
+        }
+
+        // 核销优惠券（锁定到本订单，订单取消/退款时自动恢复）
+        if (pricing.couponMember() != null) {
+            int claimed = couponMemberMapper.update(null, new LambdaUpdateWrapper<SmsCouponMember>()
+                    .set(SmsCouponMember::getStatus, 1)
+                    .set(SmsCouponMember::getOrderId, order.getId())
+                    .set(SmsCouponMember::getUseTime, LocalDateTime.now())
+                    .eq(SmsCouponMember::getId, pricing.couponMember().getId())
+                    .eq(SmsCouponMember::getStatus, 0));
+            if (claimed == 0) {
+                throw new BusinessException("优惠券已被使用，请重新选择");
+            }
+            LocalDateTime now = LocalDateTime.now();
+            int recorded = couponMapper.update(null, new LambdaUpdateWrapper<SmsCoupon>()
+                    .setSql("used_count = used_count + 1")
+                    .eq(SmsCoupon::getId, pricing.coupon().getId())
+                    .eq(SmsCoupon::getStatus, 1)
+                    .le(SmsCoupon::getStartTime, now)
+                    .ge(SmsCoupon::getEndTime, now));
+            if (recorded == 0) {
+                throw new BusinessException("优惠券已失效");
+            }
+        }
+        if (order.getPayAmount().signum() == 0) {
+            markPaid(order, LocalDateTime.now());
+        }
+        return toDetailVO(orderMapper.selectById(order.getId()));
+    }
+
+    public OrderDetailVO detailByCheckoutRequest(Long memberId, String requestId) {
+        OmsOrder order = findCheckoutOrder(memberId, requestId);
+        return order == null ? null : toDetailVO(order);
+    }
+
+    private OmsOrder findCheckoutOrder(Long memberId, String requestId) {
+        return requestId == null ? null : orderMapper.selectOne(new LambdaQueryWrapper<OmsOrder>()
+                .eq(OmsOrder::getMemberId, memberId)
+                .eq(OmsOrder::getCheckoutRequestId, requestId));
+    }
+
+    @Transactional(readOnly = true)
+    public OrderQuoteVO quote(Long memberId, OrderQuoteDTO dto) {
+        Map<Long, Integer> quantities = mergeQuantities(dto.getItems());
+        Map<Long, SmsFlashSale> flashMap = flashSaleService.activeSkuMap(quantities.keySet());
+        requireWithinFlashLimit(memberId, quantities, flashMap);
+        List<OmsOrderItem> items = priceItems(quantities, flashMap);
+        return calculatePrice(memberMapper.selectById(memberId), dto.getCouponMemberId(), items).quote();
+    }
+
+    private void requireWithinFlashLimit(Long memberId, Map<Long, Integer> quantities,
+                                         Map<Long, SmsFlashSale> flashMap) {
         // 秒杀每人限购校验（时间窗口内有效购买数量 + 本次请求数量不得超过限购数）
         for (Map.Entry<Long, Integer> entry : quantities.entrySet()) {
             SmsFlashSale flash = flashMap.get(entry.getKey());
@@ -224,13 +327,27 @@ public class OrderService {
             int limit = flash.getPerUserLimit() == null ? 1 : flash.getPerUserLimit();
             int bought = itemMapper.sumPurchasedInWindow(memberId, entry.getKey(),
                     flash.getStartTime(), flash.getEndTime());
-            if (bought + entry.getValue() > limit) {
+            if ((long) bought + entry.getValue() > limit) {
                 throw new BusinessException("该秒杀商品每人限购 " + limit + " 件，您已购买 " + bought + " 件");
             }
         }
+    }
 
+    private Map<Long, Integer> mergeQuantities(List<OrderCreateDTO.Item> requestedItems) {
+        // 合并相同 SKU 的数量
+        Map<Long, Integer> quantities = new LinkedHashMap<>();
+        for (OrderCreateDTO.Item item : requestedItems) {
+            try {
+                quantities.merge(item.getSkuId(), item.getQuantity(), Math::addExact);
+            } catch (ArithmeticException e) {
+                throw new BusinessException("购买数量超出范围");
+            }
+        }
+        return quantities;
+    }
+
+    private List<OmsOrderItem> priceItems(Map<Long, Integer> quantities, Map<Long, SmsFlashSale> flashMap) {
         List<OmsOrderItem> items = new ArrayList<>();
-        BigDecimal totalAmount = BigDecimal.ZERO;
         for (Map.Entry<Long, Integer> entry : quantities.entrySet()) {
             PmsSku sku = skuMapper.selectById(entry.getKey());
             if (sku == null) {
@@ -241,18 +358,9 @@ public class OrderService {
                 throw new BusinessException("商品已下架");
             }
             int quantity = entry.getValue();
-            // 条件扣减：stock >= quantity 才执行，杜绝超卖
-            int affected = skuMapper.update(null, new LambdaUpdateWrapper<PmsSku>()
-                    .setSql("stock = stock - " + quantity)
-                    .eq(PmsSku::getId, sku.getId())
-                    .ge(PmsSku::getStock, quantity));
-            if (affected == 0) {
+            if (sku.getStock() == null || sku.getStock() < quantity) {
                 throw new BusinessException("「" + product.getName() + "」库存不足");
             }
-            productMapper.update(null, new LambdaUpdateWrapper<PmsProduct>()
-                    .setSql("stock = GREATEST(stock - " + quantity + ", 0)")
-                    .eq(PmsProduct::getId, product.getId()));
-
             BigDecimal unitPrice = flashMap.containsKey(sku.getId())
                     ? flashMap.get(sku.getId()).getFlashPrice()
                     : sku.getPrice();
@@ -267,12 +375,14 @@ public class OrderService {
             item.setItemAmount(unitPrice.multiply(BigDecimal.valueOf(quantity))
                     .setScale(2, RoundingMode.HALF_UP));
             items.add(item);
-            totalAmount = totalAmount.add(item.getItemAmount());
         }
-        totalAmount = totalAmount.setScale(2, RoundingMode.HALF_UP);
+        return items;
+    }
 
+    private Pricing calculatePrice(UmsMember buyer, Long couponMemberId, List<OmsOrderItem> items) {
+        BigDecimal totalAmount = items.stream().map(OmsOrderItem::getItemAmount)
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
         // 运费规则：金卡及以上会员全场免运费；其余满 99 包邮
-        UmsMember buyer = memberMapper.selectById(memberId);
         int buyerLevel = buyer == null || buyer.getLevel() == null ? 1 : buyer.getLevel();
         BigDecimal freightAmount = MemberLevels.freeShipping(buyerLevel)
                 ? BigDecimal.ZERO
@@ -282,16 +392,15 @@ public class OrderService {
         BigDecimal couponAmount = BigDecimal.ZERO;
         SmsCouponMember usedCouponMember = null;
         SmsCoupon usedCoupon = null;
-        if (dto.getCouponMemberId() != null) {
-            usedCouponMember = couponMemberMapper.selectById(dto.getCouponMemberId());
-            if (usedCouponMember == null || !usedCouponMember.getMemberId().equals(memberId)
+        if (couponMemberId != null) {
+            usedCouponMember = couponMemberMapper.selectById(couponMemberId);
+            if (usedCouponMember == null || buyer == null || !usedCouponMember.getMemberId().equals(buyer.getId())
                     || usedCouponMember.getStatus() != 0) {
                 throw new BusinessException("优惠券不可用");
             }
             usedCoupon = couponMapper.selectById(usedCouponMember.getCouponId());
             LocalDateTime now = LocalDateTime.now();
-            if (usedCoupon == null || usedCoupon.getStatus() != 1
-                    || now.isBefore(usedCoupon.getStartTime()) || now.isAfter(usedCoupon.getEndTime())) {
+            if (!CouponService.isUsableNow(usedCoupon, now)) {
                 throw new BusinessException("优惠券已失效");
             }
             if (totalAmount.compareTo(usedCoupon.getMinAmount()) < 0) {
@@ -308,91 +417,148 @@ public class OrderService {
                 couponAmount = totalAmount;
             }
         }
-
-        OmsOrder order = new OmsOrder();
-        order.setOrderSn(generateOrderSn());
-        order.setMemberId(memberId);
-        order.setTotalAmount(totalAmount);
-        order.setCouponAmount(couponAmount);
-        order.setFreightAmount(freightAmount);
-        order.setPayAmount(totalAmount.subtract(couponAmount).add(freightAmount));
-        order.setCouponId(usedCoupon == null ? null : usedCoupon.getId());
-        order.setStatus(STATUS_UNPAID);
-        order.setReceiverName(dto.getReceiverName());
-        order.setReceiverPhone(dto.getReceiverPhone());
-        order.setReceiverAddress(dto.getReceiverAddress());
-        order.setNote(dto.getNote());
-        orderMapper.insert(order);
-
-        for (OmsOrderItem item : items) {
-            item.setOrderId(order.getId());
-            itemMapper.insert(item);
-        }
-
-        // 核销优惠券（锁定到本订单，订单取消/退款时自动恢复）
-        if (usedCouponMember != null) {
-            couponMemberMapper.update(null, new LambdaUpdateWrapper<SmsCouponMember>()
-                    .set(SmsCouponMember::getStatus, 1)
-                    .set(SmsCouponMember::getOrderId, order.getId())
-                    .set(SmsCouponMember::getUseTime, LocalDateTime.now())
-                    .eq(SmsCouponMember::getId, usedCouponMember.getId()));
-            couponMapper.update(null, new LambdaUpdateWrapper<SmsCoupon>()
-                    .setSql("used_count = used_count + 1")
-                    .eq(SmsCoupon::getId, usedCoupon.getId()));
-        }
-        return toDetailVO(orderMapper.selectById(order.getId()));
+        BigDecimal payAmount = totalAmount.subtract(couponAmount).add(freightAmount);
+        return new Pricing(new OrderQuoteVO(items, totalAmount, freightAmount, couponAmount, payAmount),
+                usedCouponMember, usedCoupon);
     }
+
+    private record Pricing(OrderQuoteVO quote, SmsCouponMember couponMember, SmsCoupon coupon) {}
 
     /**
      * 发起支付：返回支付宝收银台跳转 URL。
      * 生产语义：未配置支付渠道时明确报错，**绝不**以模拟入账代替真实支付。
      */
-    @Transactional(readOnly = true)
-    public Map<String, Object> pay(Long memberId, Long id) {
-        OmsOrder order = getMemberOrder(memberId, id);
+    @Transactional
+    public Map<String, Object> pay(Long memberId, Long id, String returnHost) {
+        OmsOrder order = requireOrderOwner(lockOrder(id), memberId);
         if (order.getStatus() != STATUS_UNPAID) {
             throw new BusinessException("当前订单状态不可支付");
         }
-        if (!alipayService.isEnabled()) {
-            throw new BusinessException("支付功能尚未配置，请联系管理员");
+        LocalDateTime paymentDeadline = paymentDeadline(order);
+        if (!paymentDeadline.isAfter(LocalDateTime.now())) {
+            throw new BusinessException("订单已超过付款时限");
         }
-        return Map.of("payUrl", alipayService.buildPagePayUrl(order));
+        if (order.getPayAmount().signum() == 0) {
+            markPaid(order, LocalDateTime.now());
+            return Map.of("paid", true);
+        }
+        AlipayService.PaymentPage page = alipayService.buildPagePayUrl(order, paymentDeadline, returnHost);
+        if (order.getPaymentCheckTime() == null || order.getPaymentProfileId() == null) {
+            orderMapper.update(null, new LambdaUpdateWrapper<OmsOrder>()
+                    .set(OmsOrder::getPaymentProfileId, page.profileId())
+                    .set(order.getPaymentCheckTime() == null, OmsOrder::getPaymentCheckTime, LocalDateTime.now())
+                    .eq(OmsOrder::getId, order.getId()));
+        }
+        return Map.of("payUrl", page.url());
+    }
+
+    @Transactional(readOnly = true)
+    public boolean verifyPaymentNotice(String orderSn, Map<String, String> params) {
+        if (!StringUtils.hasText(orderSn)) {
+            return false;
+        }
+        OmsOrder order = orderMapper.selectOne(new LambdaQueryWrapper<OmsOrder>()
+                .eq(OmsOrder::getOrderSn, orderSn));
+        return order != null && alipayService.verifyNotify(order, params);
+    }
+
+    public List<OmsOrder> listOrdersForPaymentCheck(LocalDateTime checkBefore) {
+        return orderMapper.selectList(new LambdaQueryWrapper<OmsOrder>()
+                .in(OmsOrder::getStatus, STATUS_UNPAID, STATUS_CLOSED)
+                .le(OmsOrder::getPaymentCheckTime, checkBefore)
+                .orderByAsc(OmsOrder::getPaymentCheckTime, OmsOrder::getId)
+                .last("LIMIT 10"));
+    }
+
+    public boolean claimPaymentCheck(OmsOrder order, LocalDateTime checkBefore) {
+        return orderMapper.update(null, new LambdaUpdateWrapper<OmsOrder>()
+                .set(OmsOrder::getPaymentCheckTime, LocalDateTime.now())
+                .eq(OmsOrder::getId, order.getId())
+                .eq(OmsOrder::getStatus, order.getStatus())
+                .le(OmsOrder::getPaymentCheckTime, checkBefore)) > 0;
+    }
+
+    public boolean isPaymentExpired(OmsOrder order) {
+        return !paymentDeadline(order).isAfter(LocalDateTime.now());
+    }
+
+    @Transactional
+    public void finishUnpaidPaymentCheck(Long orderId) {
+        OmsOrder order = lockOrder(orderId);
+        if (order.getPaymentCheckTime() == null) {
+            return;
+        }
+        if (order.getStatus() == STATUS_UNPAID) {
+            closeOrder(order);
+        }
+        setPaymentCheckTime(orderId, null);
+    }
+
+    private void setPaymentCheckTime(Long orderId, LocalDateTime time) {
+        orderMapper.update(null, new LambdaUpdateWrapper<OmsOrder>()
+                .set(OmsOrder::getPaymentCheckTime, time)
+                .eq(OmsOrder::getId, orderId));
     }
 
     /**
-     * 支付入账（支付宝异步通知调用）：以订单号定位，金额校验 + 幂等。
+     * 支付入账（支付宝通知或签名查单调用）：以订单号定位，金额校验 + 幂等。
      */
     @Transactional
-    public void payByOrderSn(String orderSn, BigDecimal paidAmount) {
+    public void payByOrderSn(String orderSn, BigDecimal paidAmount, LocalDateTime paidAt) {
         OmsOrder order = orderMapper.selectOne(new LambdaQueryWrapper<OmsOrder>()
-                .eq(OmsOrder::getOrderSn, orderSn));
+                .eq(OmsOrder::getOrderSn, orderSn).last("FOR UPDATE"));
         if (order == null) {
             throw new BusinessException("订单不存在：" + orderSn);
-        }
-        if (order.getStatus() != STATUS_UNPAID) {
-            return; // 已处理过（幂等）
         }
         if (paidAmount == null || paidAmount.compareTo(order.getPayAmount()) != 0) {
             throw new BusinessException("支付金额与订单金额不符");
         }
-        markPaid(order);
+        if (order.getStatus() == STATUS_CLOSED && order.getPayTime() == null) {
+            queueLatePaymentRefund(order);
+            if (order.getPaymentCheckTime() != null) {
+                setPaymentCheckTime(order.getId(), null);
+            }
+        } else if (order.getStatus() == STATUS_UNPAID) {
+            markPaid(order, paidAt);
+        }
+    }
+
+    private void queueLatePaymentRefund(OmsOrder order) {
+        Long existing = returnMapper.selectCount(new LambdaQueryWrapper<OmsOrderReturn>()
+                .eq(OmsOrderReturn::getOrderId, order.getId())
+                .in(OmsOrderReturn::getStatus, OmsOrderReturn.PROCESSING, OmsOrderReturn.REFUNDED));
+        if (existing > 0) {
+            return;
+        }
+        OmsOrderReturn refund = new OmsOrderReturn();
+        refund.setOrderId(order.getId());
+        refund.setOrderSn(order.getOrderSn());
+        refund.setMemberId(order.getMemberId());
+        refund.setReason("关闭订单收到付款，自动原路退款");
+        refund.setAmount(order.getPayAmount());
+        refund.setStatus(OmsOrderReturn.PROCESSING);
+        returnMapper.insert(refund);
     }
 
     /**
      * 标记订单已支付：条件更新（防并发重复入账）→ 累计销量 → 会员成长值与积分批次入账。
      * 返回 false 表示订单已被其他请求处理（CAS 抢占失败）。
      */
-    private boolean markPaid(OmsOrder order) {
+    private boolean markPaid(OmsOrder order, LocalDateTime paidAt) {
         int affected = orderMapper.update(null, new LambdaUpdateWrapper<OmsOrder>()
                 .set(OmsOrder::getStatus, STATUS_UNSHIPPED)
-                .set(OmsOrder::getPayTime, LocalDateTime.now())
+                .set(OmsOrder::getPayTime, paidAt)
+                .set(OmsOrder::getPaymentCheckTime, null)
                 .eq(OmsOrder::getId, order.getId())
                 .eq(OmsOrder::getStatus, STATUS_UNPAID));
         if (affected == 0) {
             return false;
         }
+        UmsMember member = memberMapper.lockById(order.getMemberId());
+        List<OmsOrderItem> items = listItems(order.getId());
+        lockOrderProducts(items);
         // 支付成功累计销量
-        for (OmsOrderItem item : listItems(order.getId())) {
+        for (OmsOrderItem item : items) {
             skuMapper.update(null, new LambdaUpdateWrapper<PmsSku>()
                     .setSql("sales = sales + " + item.getQuantity())
                     .eq(PmsSku::getId, item.getSkuId()));
@@ -404,12 +570,12 @@ public class OrderService {
         // 成长值 += 实付金额（只增不减，决定等级——积分消费不会掉级）；
         // 积分 += 实付金额 × 等级倍率（站内货币，可在积分商城兑换优惠券）；
         // 同时写入积分批次账本（12 个月滚动过期）。
-        UmsMember member = memberMapper.selectById(order.getMemberId());
-        if (member != null) {
+        if (member != null && order.getPayAmount().signum() > 0) {
             int payYuan = order.getPayAmount().intValue();
             int currentGrowth = member.getGrowth() == null ? 0 : member.getGrowth();
             int currentPoints = member.getPoints() == null ? 0 : member.getPoints();
-            int earnedPoints = (int) ((long) payYuan * MemberLevels.pointPercent(member.getLevel()) / 100);
+            int earnedPoints = order.getPayAmount()
+                    .multiply(BigDecimal.valueOf(MemberLevels.pointPercent(member.getLevel()), 2)).intValue();
             int newGrowth = currentGrowth + payYuan;
             UmsMember memberUpdate = new UmsMember();
             memberUpdate.setId(member.getId());
@@ -417,8 +583,7 @@ public class OrderService {
             memberUpdate.setGrowth(newGrowth);
             memberUpdate.setLevel(MemberLevels.resolveLevel(newGrowth));
             memberMapper.updateById(memberUpdate);
-            pointsLedgerService.earn(member.getId(), earnedPoints,
-                    "订单 " + order.getOrderSn() + " 消费积分");
+            pointsLedgerService.earnForOrder(order, earnedPoints);
         }
         return true;
     }
@@ -428,19 +593,11 @@ public class OrderService {
      */
     @Transactional
     public void cancel(Long memberId, Long id) {
-        OmsOrder order = getMemberOrder(memberId, id);
+        OmsOrder order = requireOrderOwner(lockOrder(id), memberId);
         if (order.getStatus() != STATUS_UNPAID) {
             throw new BusinessException("仅待付款订单可以取消，已支付订单请申请退款");
         }
-        restoreStockAndCoupon(order);
-        int affected = orderMapper.update(null, new LambdaUpdateWrapper<OmsOrder>()
-                .set(OmsOrder::getStatus, STATUS_CLOSED)
-                .set(OmsOrder::getCloseTime, LocalDateTime.now())
-                .eq(OmsOrder::getId, id)
-                .eq(OmsOrder::getStatus, STATUS_UNPAID));
-        if (affected == 0) {
-            throw new BusinessException("订单状态已变更，请刷新后重试");
-        }
+        closeOrder(order);
     }
 
     /**
@@ -448,7 +605,8 @@ public class OrderService {
      */
     @Transactional
     public void receive(Long memberId, Long id) {
-        OmsOrder order = getMemberOrder(memberId, id);
+        OmsOrder order = requireOrderOwner(lockOrder(id), memberId);
+        requireNoActiveRefund(id);
         if (order.getStatus() != STATUS_SHIPPED) {
             throw new BusinessException("当前订单状态不可确认收货");
         }
@@ -486,19 +644,36 @@ public class OrderService {
     // ==================================================================
 
     /**
-     * 回补库存与销量、恢复优惠券（关闭订单 / 退款通过共用）。
+     * 先关闭订单，再回补库存、销量和优惠券。调用者持有订单行锁。
      */
-    public void restoreStockAndCoupon(OmsOrder order) {
+    void closeOrder(OmsOrder order) {
+        int affected = orderMapper.update(null, new LambdaUpdateWrapper<OmsOrder>()
+                .set(OmsOrder::getStatus, STATUS_CLOSED)
+                .set(OmsOrder::getCloseTime, LocalDateTime.now())
+                .eq(OmsOrder::getId, order.getId())
+                .eq(OmsOrder::getStatus, order.getStatus()));
+        if (affected == 0) {
+            throw new BusinessException("订单状态已变更，请刷新后重试");
+        }
+        restoreStockAndCoupon(order);
+    }
+
+    private void restoreStockAndCoupon(OmsOrder order) {
         List<OmsOrderItem> items = listItems(order.getId());
-        boolean paid = order.getStatus() != null && order.getStatus() >= STATUS_UNSHIPPED;
+        lockOrderProducts(items);
+        boolean paid = order.getStatus() == STATUS_UNSHIPPED || order.getStatus() == STATUS_SHIPPED
+                || order.getStatus() == STATUS_COMPLETED;
         for (OmsOrderItem item : items) {
             int quantity = item.getQuantity();
-            skuMapper.update(null, new LambdaUpdateWrapper<PmsSku>()
+            int restored = skuMapper.update(null, new LambdaUpdateWrapper<PmsSku>()
                     .setSql("stock = stock + " + quantity)
-                    .eq(PmsSku::getId, item.getSkuId()));
-            productMapper.update(null, new LambdaUpdateWrapper<PmsProduct>()
-                    .setSql("stock = stock + " + quantity)
-                    .eq(PmsProduct::getId, item.getProductId()));
+                    .eq(PmsSku::getId, item.getSkuId())
+                    .eq(PmsSku::getProductId, item.getProductId()));
+            if (restored > 0) {
+                productMapper.update(null, new LambdaUpdateWrapper<PmsProduct>()
+                        .setSql("stock = stock + " + quantity)
+                        .eq(PmsProduct::getId, item.getProductId()));
+            }
             if (paid) {
                 skuMapper.update(null, new LambdaUpdateWrapper<PmsSku>()
                         .setSql("sales = GREATEST(sales - " + quantity + ", 0)")
@@ -535,13 +710,48 @@ public class OrderService {
         return order;
     }
 
-    /** 查询会员本人的订单，非本人订单一律视为不存在（防越权） */
+    OmsOrder lockOrder(Long id) {
+        OmsOrder order = orderMapper.lockById(id);
+        if (order == null) {
+            throw new BusinessException("订单不存在");
+        }
+        return order;
+    }
+
+    void requireNoActiveRefund(Long orderId) {
+        Long active = returnMapper.selectCount(new LambdaQueryWrapper<OmsOrderReturn>()
+                .eq(OmsOrderReturn::getOrderId, orderId)
+                .in(OmsOrderReturn::getStatus, OmsOrderReturn.PENDING, OmsOrderReturn.PROCESSING, OmsOrderReturn.AWAITING_STOCK));
+        if (active > 0) {
+            throw new BusinessException("订单有退款正在处理");
+        }
+    }
+
     private OmsOrder getMemberOrder(Long memberId, Long id) {
-        OmsOrder order = orderMapper.selectById(id);
+        return requireOrderOwner(orderMapper.selectById(id), memberId);
+    }
+
+    private OmsOrder requireOrderOwner(OmsOrder order, Long memberId) {
         if (order == null || !order.getMemberId().equals(memberId)) {
             throw new BusinessException("订单不存在");
         }
         return order;
+    }
+
+    void lockProductsForOrder(Long orderId) {
+        lockOrderProducts(listItems(orderId));
+    }
+
+    private void lockOrderProducts(List<OmsOrderItem> items) {
+        items.stream().map(OmsOrderItem::getProductId).distinct().sorted().forEach(productMapper::lockById);
+    }
+
+    private LocalDateTime paymentDeadline(OmsOrder order) {
+        return order.getCreateTime().plusMinutes(payTimeoutMinutes);
+    }
+
+    static LocalDateTime returnDeadline(OmsOrder order) {
+        return order.getReceiveTime() == null ? null : order.getReceiveTime().plusDays(RETURN_DAYS);
     }
 
     private List<OmsOrderItem> listItems(Long orderId) {
@@ -570,18 +780,35 @@ public class OrderService {
         Map<Long, UmsMember> memberMap = memberMapper.selectBatchIds(
                         orders.stream().map(OmsOrder::getMemberId).distinct().toList())
                 .stream().collect(Collectors.toMap(UmsMember::getId, Function.identity()));
-        Set<Long> commentedOrderIds = commentMapper.selectList(new LambdaQueryWrapper<PmsComment>()
-                        .select(PmsComment::getOrderId)
+        Map<Long, Set<Long>> reviewedProducts = commentMapper.selectList(new LambdaQueryWrapper<PmsComment>()
+                        .select(PmsComment::getOrderId, PmsComment::getProductId)
                         .in(PmsComment::getOrderId, orderIds))
-                .stream().map(PmsComment::getOrderId).collect(Collectors.toSet());
+                .stream().collect(Collectors.groupingBy(PmsComment::getOrderId,
+                        Collectors.mapping(PmsComment::getProductId, Collectors.toSet())));
 
+        Map<Long, Integer> refundStatuses = returnMapper.selectList(new LambdaQueryWrapper<OmsOrderReturn>()
+                        .select(OmsOrderReturn::getOrderId, OmsOrderReturn::getStatus)
+                        .in(OmsOrderReturn::getOrderId, orderIds).orderByDesc(OmsOrderReturn::getId))
+                .stream().collect(Collectors.toMap(OmsOrderReturn::getOrderId, OmsOrderReturn::getStatus,
+                        (latest, older) -> latest));
+
+        long serverTimeEpochMs = System.currentTimeMillis();
         return orders.stream().map(order -> {
             OrderVO vo = new OrderVO();
             BeanUtils.copyProperties(order, vo);
+            vo.setServerTimeEpochMs(serverTimeEpochMs);
             UmsMember member = memberMap.get(order.getMemberId());
             vo.setMemberNickname(member == null ? "" : member.getNickname());
-            vo.setCommented(commentedOrderIds.contains(order.getId()));
+            vo.setRefundStatus(refundStatuses.get(order.getId()));
+            if (order.getStatus() == STATUS_UNPAID) {
+                vo.setPaymentDeadline(paymentDeadline(order));
+            }
+            if (order.getStatus() == STATUS_COMPLETED) {
+                vo.setReturnDeadline(returnDeadline(order));
+            }
             List<OmsOrderItem> items = itemsMap.getOrDefault(order.getId(), List.of());
+            Set<Long> reviewed = reviewedProducts.getOrDefault(order.getId(), Set.of());
+            vo.setCommented(!items.isEmpty() && items.stream().allMatch(item -> reviewed.contains(item.getProductId())));
             vo.setItemCount(items.stream().mapToInt(OmsOrderItem::getQuantity).sum());
             if (!items.isEmpty()) {
                 vo.setFirstItemName(items.get(0).getProductName());
@@ -603,6 +830,11 @@ public class OrderService {
             vo.setMemberNickname(member.getNickname());
         }
         vo.setItems(listItems(order.getId()));
+        if (order.getStatus() == STATUS_COMPLETED) {
+            vo.setReviewedProductIds(commentMapper.selectList(new LambdaQueryWrapper<PmsComment>()
+                            .select(PmsComment::getProductId).eq(PmsComment::getOrderId, order.getId()))
+                    .stream().map(PmsComment::getProductId).toList());
+        }
         vo.setReturnApply(returnMapper.selectOne(new LambdaQueryWrapper<OmsOrderReturn>()
                 .eq(OmsOrderReturn::getOrderId, order.getId())
                 .orderByDesc(OmsOrderReturn::getId)

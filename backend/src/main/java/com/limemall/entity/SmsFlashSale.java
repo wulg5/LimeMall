@@ -1,6 +1,7 @@
 package com.limemall.entity;
 
 import com.baomidou.mybatisplus.annotation.IdType;
+import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.annotation.TableId;
 import com.baomidou.mybatisplus.annotation.TableName;
 import lombok.Data;
@@ -23,6 +24,12 @@ public class SmsFlashSale {
 
     /** 参与秒杀的 SKU（唯一） */
     private Long skuId;
+
+    @TableField(exist = false)
+    private Long productId;
+
+    @TableField(exist = false)
+    private String productName;
 
     /** 秒杀价 */
     private BigDecimal flashPrice;

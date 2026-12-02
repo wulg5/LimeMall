@@ -71,8 +71,8 @@ export function getExchangeCoupons() {
 }
 
 /** 积分兑换优惠券 */
-export function exchangeCoupon(id) {
-  return request.post(`/portal/coupons/${id}/exchange`)
+export function exchangeCoupon(id, expectedPoints, requestId) {
+  return request.post(`/portal/coupons/${id}/exchange`, undefined, { params: { expectedPoints, requestId } })
 }
 
 /* ---------------- 商品评价 ---------------- */
@@ -89,8 +89,16 @@ export function submitComments(data) {
 
 /* ---------------- 订单 ---------------- */
 
+export function getOrderQuote(data) {
+  return request.post('/portal/orders/quote', data)
+}
+
 export function createOrder(data) {
   return request.post('/portal/orders', data)
+}
+
+export function getCheckoutResult(requestId) {
+  return request.get(`/portal/orders/checkout/${requestId}`)
 }
 
 export function getMyOrders(params) {
@@ -102,7 +110,7 @@ export function getMyOrderDetail(id) {
 }
 
 export function payOrder(id) {
-  return request.post(`/portal/orders/${id}/pay`)
+  return request.post(`/portal/orders/${id}/pay`, undefined, { params: { returnHost: window.location.hostname } })
 }
 
 export function cancelOrder(id) {
@@ -137,6 +145,10 @@ export function getPointsRecords(params) {
 
 export function getChatCurrent() {
   return request.get('/portal/chat/current')
+}
+
+export function getChatMessages(sessionId, beforeId) {
+  return request.get(`/portal/chat/sessions/${sessionId}/messages`, { params: { beforeId } })
 }
 
 export function sendChatMessage(content) {

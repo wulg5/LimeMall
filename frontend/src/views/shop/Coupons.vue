@@ -2,14 +2,21 @@
   <div class="coupons-page">
     <h1 class="page-title">领券中心</h1>
 
-    <el-tabs v-model="activeTab" @tab-change="handleTabChange">
+    <el-tabs :model-value="activeTab" @tab-change="handleTabChange">
       <el-tab-pane label="可领取优惠券" name="available" />
       <el-tab-pane label="我的优惠券" name="mine" />
     </el-tabs>
 
+    <div v-if="!shopStore.token" class="login-hint">
+      <el-empty :description="activeTab === 'mine' ? '登录后查看我的优惠券' : '登录后查看可领取的优惠券'">
+        <el-button type="primary" @click="goLogin">去登录</el-button>
+      </el-empty>
+    </div>
+
     <!-- 领券中心 -->
-    <template v-if="activeTab === 'available'">
-      <div v-if="available.length" class="coupon-grid">
+    <template v-else-if="activeTab === 'available'">
+      <load-state v-if="loading || couponError" :loading="loading" :error="couponError" @retry="loadCoupons('available')" />
+      <div v-else-if="available.length" class="coupon-grid">
         <div v-for="coupon in available" :key="coupon.id" class="coupon-card" :class="{ disabled: coupon.received || coupon.remaining <= 0 }">
           <div class="coupon-value">
             <template v-if="coupon.type === 1">
@@ -26,6 +33,7 @@
             <div class="coupon-remain">剩余 {{ coupon.remaining }} 张</div>
           </div>
           <el-button class="receive-btn" :disabled="coupon.received || coupon.remaining <= 0"
+                     :loading="receiving.has(coupon.id)"
                      @click="handleReceive(coupon)">
             {{ coupon.received ? '已领取' : coupon.remaining <= 0 ? '已领完' : '立即领取' }}
           </el-button>
@@ -36,15 +44,8 @@
 
     <!-- 我的优惠券 -->
     <template v-else>
-      <div v-if="!shopStore.token" class="login-hint">
-        <el-empty description="登录后查看我的优惠券">
-          <el-button type="primary" @click="$router.push({ path: '/shop/login', query: { redirect: '/shop/coupons?tab=mine' } })">
-            去登录
-          </el-button>
-        </el-empty>
-      </div>
-      <template v-else>
-        <div v-if="mine.length" class="coupon-grid">
+        <load-state v-if="loading || couponError" :loading="loading" :error="couponError" @retry="loadCoupons('mine')" />
+        <div v-else-if="mine.length" class="coupon-grid">
           <div v-for="coupon in mine" :key="coupon.id" class="coupon-card" :class="{ disabled: coupon.status !== 0 }">
             <div class="coupon-value">
               <template v-if="coupon.type === 1">
@@ -65,15 +66,15 @@
           </div>
         </div>
         <el-empty v-else description="还没有领取过优惠券">
-          <el-button type="primary" @click="activeTab = 'available'">去领券</el-button>
+          <el-button type="primary" @click="handleTabChange('available')">去领券</el-button>
         </el-empty>
-      </template>
     </template>
   </div>
 </template>
 
 <script setup>
-import { onMounted, ref } from 'vue'
+import LoadState from '@/components/LoadState.vue'
+import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { getAvailableCoupons, getMyCoupons, receiveCoupon } from '@/api/portal'
@@ -84,36 +85,63 @@ const route = useRoute()
 const router = useRouter()
 const shopStore = useShopStore()
 
-const activeTab = ref(route.query.tab === 'mine' ? 'mine' : 'available')
+const activeTab = computed(() => route.query.tab === 'mine' ? 'mine' : 'available')
 const available = ref([])
 const mine = ref([])
+const loading = ref(false)
+const couponError = ref(false)
+const receiving = ref(new Set())
+let version = 0
 
-onMounted(async () => {
-  if (shopStore.token) {
-    ;[available.value, mine.value] = await Promise.all([getAvailableCoupons(), getMyCoupons()])
-  }
-})
-
-async function handleTabChange(tab) {
-  if (!shopStore.token) {
-    router.push({ path: '/shop/login', query: { redirect: '/shop/coupons?tab=' + tab } })
-    return
-  }
-  if (tab === 'mine') {
-    mine.value = await getMyCoupons()
+watch([activeTab, () => shopStore.token], ([tab, token]) => {
+  if (token) {
+    loadCoupons(tab)
   } else {
-    available.value = await getAvailableCoupons()
+    version++
+    loading.value = false
+    couponError.value = false
   }
+}, { immediate: true })
+
+async function loadCoupons(tab) {
+  const request = ++version
+  loading.value = true
+  couponError.value = false
+  try {
+    const getCoupons = tab === 'mine' ? getMyCoupons : getAvailableCoupons
+    const coupons = await getCoupons()
+    if (request !== version) return
+    const target = tab === 'mine' ? mine : available
+    target.value = coupons
+  } catch {
+    if (request === version) couponError.value = true
+  } finally {
+    if (request === version) loading.value = false
+  }
+}
+
+function handleTabChange(tab) {
+  router.push({ query: { ...route.query, tab: tab === 'mine' ? 'mine' : undefined } })
+}
+
+function goLogin() {
+  router.push({ path: '/shop/login', query: { redirect: route.fullPath } })
 }
 
 async function handleReceive(coupon) {
   if (!shopStore.token) {
-    router.push({ path: '/shop/login', query: { redirect: '/shop/coupons' } })
+    goLogin()
     return
   }
-  await receiveCoupon(coupon.id)
-  ElMessage.success('领取成功，可在「我的优惠券」中查看')
-  available.value = await getAvailableCoupons()
+  if (receiving.value.has(coupon.id)) return
+  receiving.value.add(coupon.id)
+  try {
+    await receiveCoupon(coupon.id)
+    ElMessage.success('领取成功，可在「我的优惠券」中查看')
+    if (shopStore.token) await loadCoupons(activeTab.value)
+  } finally {
+    receiving.value.delete(coupon.id)
+  }
 }
 </script>
 
@@ -227,4 +255,11 @@ async function handleReceive(coupon) {
     grid-template-columns: 1fr;
   }
 }
+
+.coupon-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 315px), 1fr)); }
+.coupon-card { border: 1px solid var(--line); box-shadow: none; }
+.coupon-card::before { background: var(--action); }
+.coupon-value { color: var(--price); }
+.coupon-info { overflow-wrap: anywhere; }
+@media (max-width: 390px) { .coupon-card { gap: 8px; } .coupon-value { width: 79px; } }
 </style>

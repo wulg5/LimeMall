@@ -2,14 +2,13 @@ package com.limemall.vo;
 
 import lombok.Data;
 
-import java.math.BigDecimal;
-import java.time.LocalDateTime;
-
 /**
  * 商城前台首页数据（分类树 + 热销 + 新品）。
  */
 @Data
 public class PortalHomeVO {
+
+    private long serverTimeEpochMs;
 
     /** 分类树 */
     private java.util.List<CategoryNodeVO> categories;

@@ -11,7 +11,8 @@
         <div class="b-label">我的积分</div>
         <div class="b-value">{{ shopStore.info?.points ?? 0 }}</div>
         <div v-if="shopStore.info?.expiringPoints > 0" class="b-expire">
-          {{ shopStore.info.expiringPoints }} 分将于 {{ shopStore.info.expiringDate || '近期' }} 过期
+          30 天内有 {{ shopStore.info.expiringPoints }} 分到期
+          <span v-if="shopStore.info.expiringDate">，最近到期日为 {{ shopStore.info.expiringDate }}</span>
         </div>
         <level-badge :level="shopStore.info?.level || 1" />
       </div>
@@ -24,11 +25,25 @@
     <el-tabs v-model="activeTab" class="points-tabs" @tab-change="handleTabChange">
       <el-tab-pane label="兑换专区" name="exchange">
 
+    <div v-if="shopStore.token && Object.keys(pendingExchanges).length" class="rule-card">
+      <h3>待确认兑换</h3>
+      <ul>
+        <li v-for="attempt in pendingExchanges" :key="attempt.requestId">
+          {{ attempt.name }}（{{ attempt.expectedPoints }} 积分）
+          <el-button link type="primary" :loading="exchangingId === attempt.id" @click="handleExchange(attempt)">
+            确认兑换结果
+          </el-button>
+        </li>
+      </ul>
+    </div>
+
     <!-- 兑换列表 -->
     <div class="coupon-grid">
       <div v-for="coupon in coupons" :key="coupon.id" class="ex-card">
         <div class="ex-top">
-          <div class="ex-amount"><i>¥</i>{{ Number(coupon.amount) }}</div>
+          <div class="ex-amount">
+            <i v-if="coupon.type === 1">¥</i>{{ Number(coupon.amount) }}<i v-if="coupon.type === 2">折</i>
+          </div>
           <span class="ex-type">{{ coupon.type === 1 ? '满减券' : '折扣券' }}</span>
         </div>
         <div class="ex-name">{{ coupon.name }}</div>
@@ -39,15 +54,17 @@
         <div class="ex-footer">
           <div class="ex-points">{{ coupon.pointsPrice }}<span> 积分</span></div>
           <el-button type="warning" size="small"
-                     :disabled="!shopStore.token || (shopStore.info?.points ?? 0) < coupon.pointsPrice"
+                     :disabled="!shopStore.token || (!pendingExchanges[coupon.id] && (shopStore.info?.points ?? 0) < coupon.pointsPrice)"
                      :loading="exchangingId === coupon.id"
                      @click="handleExchange(coupon)">
             {{ !shopStore.token ? '请先登录'
+              : pendingExchanges[coupon.id] ? '确认兑换结果'
               : (shopStore.info?.points ?? 0) < coupon.pointsPrice ? '积分不足' : '立即兑换' }}
           </el-button>
         </div>
       </div>
-      <el-empty v-if="!coupons.length" description="暂无可兑换的优惠券" />
+      <load-state v-if="exchangeLoading || exchangeError" :loading="exchangeLoading" :error="exchangeError" @retry="loadExchangeCoupons" />
+      <el-empty v-else-if="!coupons.length" description="暂无可兑换的优惠券" />
     </div>
 
     <div class="rule-card">
@@ -55,7 +72,7 @@
       <ul>
         <li>积分通过购物获取：实付 1 元 = 1 积分（金卡 1.2 倍、钻石 1.5 倍，向下取整）。</li>
         <li>积分有效期为获得后 12 个月，到期未使用的部分自动过期清零（按批次先进先出核销）。</li>
-        <li>兑换比例固定为 100 积分 = 1 元面额，仅可兑换标注「积分兑」的优惠券。</li>
+        <li>已开启积分兑换的满减券按 100 积分兑换 1 元面额，折扣券可在领券中心免费领取。</li>
         <li>兑换成功后优惠券自动发放到「我的优惠券」，使用规则与普通领券一致。</li>
         <li>积分消费不影响会员等级；等级由成长值（消费金额累计）决定，只升不降。</li>
       </ul>
@@ -64,21 +81,24 @@
 
       <el-tab-pane label="积分明细" name="records">
         <div class="record-card">
-          <el-table v-loading="recordsLoading" :data="records">
+          <load-state v-if="recordsError" :error="recordsError" @retry="loadRecords" />
+          <el-table v-else v-loading="recordsLoading" :data="records" :empty-text="recordsLoading ? '正在加载…' : '暂无积分明细'">
             <el-table-column prop="createTime" label="时间" width="170" />
             <el-table-column label="类型" width="100">
               <template #default="{ row }">
                 <el-tag :type="row.type === 1 ? 'success' : row.type === 2 ? 'warning' : 'info'">
-                  {{ row.type === 1 ? '获取' : row.type === 2 ? '消费' : '过期' }}
+                  {{ POINTS_LOG_TYPES[row.type] || '未知' }}
                 </el-tag>
               </template>
             </el-table-column>
             <el-table-column label="变动" width="110">
               <template #default="{ row }">
-                <span :class="row.amount >= 0 ? 'plus' : 'minus'">
-                  {{ row.amount > 0 ? '+' : '' }}{{ row.amount }}
-                </span>
+                <span v-if="row.type === 1" class="plus">{{ row.earnedAmount != null ? `+${row.earnedAmount}` : '—' }}</span>
+                <span v-else class="minus">{{ row.amount }}</span>
               </template>
+            </el-table-column>
+            <el-table-column label="批次剩余" width="110">
+              <template #default="{ row }">{{ row.type === 1 ? row.amount : '—' }}</template>
             </el-table-column>
             <el-table-column prop="remark" label="说明" min-width="220" show-overflow-tooltip />
             <el-table-column label="过期时间" width="170">
@@ -87,8 +107,8 @@
             <el-table-column label="状态" width="100">
               <template #default="{ row }">
                 <template v-if="row.type === 1">
-                  <el-tag :type="row.status === 1 ? 'info' : 'success'" size="small">
-                    {{ row.status === 1 ? '已过期/已用' : '有效' }}
+                  <el-tag :type="batchStatus(row) === '有效' ? 'success' : 'info'" size="small">
+                    {{ batchStatus(row) }}
                   </el-tag>
                 </template>
                 <span v-else>-</span>
@@ -106,23 +126,43 @@
 </template>
 
 <script setup>
-import { onMounted, ref } from 'vue'
+import LoadState from '@/components/LoadState.vue'
+import { onMounted, onUnmounted, ref, watch } from 'vue'
+import dayjs from 'dayjs'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { exchangeCoupon, getExchangeCoupons, getPointsRecords } from '@/api/portal'
 import { useShopStore } from '@/stores/shop'
+import { newCartRevision } from '@/stores/cart'
 import LevelBadge from '@/components/LevelBadge.vue'
+
+const POINTS_LOG_TYPES = { 1: '获取', 2: '消费', 3: '过期', 4: '退款撤回' }
+
+function batchStatus(row) {
+  if (row.status === 2) return '已撤回'
+  if (row.status === 1 || dayjs(row.expireTime).valueOf() <= Date.now()) return '已过期'
+  return row.amount > 0 ? '有效' : '已用完'
+}
 
 const shopStore = useShopStore()
 
 const coupons = ref([])
 const exchangingId = ref(null)
+const pendingExchanges = ref({})
+const exchangeMemory = new Map()
 const activeTab = ref('exchange')
 const records = ref([])
 const recordsTotal = ref(0)
 const recordsPage = ref(1)
 const recordsLoading = ref(false)
+const recordsError = ref(false)
+const exchangeLoading = ref(true)
+const exchangeError = ref(false)
+
+watch(() => shopStore.info?.id, syncPendingExchanges, { immediate: true })
+onUnmounted(() => window.removeEventListener('storage', syncPendingExchanges))
 
 onMounted(async () => {
+  window.addEventListener('storage', syncPendingExchanges)
   if (shopStore.token && !shopStore.info) {
     try {
       await shopStore.fetchMe()
@@ -130,7 +170,7 @@ onMounted(async () => {
       /* 拦截器处理 */
     }
   }
-  coupons.value = await getExchangeCoupons()
+  await loadExchangeCoupons()
   if (shopStore.token) {
     await loadRecords()
   }
@@ -142,35 +182,119 @@ function handleTabChange(name) {
   }
 }
 
+async function loadExchangeCoupons() {
+  exchangeLoading.value = true
+  exchangeError.value = false
+  try {
+    coupons.value = await getExchangeCoupons()
+  } catch {
+    exchangeError.value = true
+  } finally {
+    exchangeLoading.value = false
+  }
+}
+
 async function loadRecords() {
   recordsLoading.value = true
+  recordsError.value = false
   try {
     const data = await getPointsRecords({ pageNum: recordsPage.value, pageSize: 10 })
     records.value = data.records
     recordsTotal.value = data.total
+  } catch {
+    recordsError.value = true
   } finally {
     recordsLoading.value = false
   }
 }
 
-async function handleExchange(coupon) {
+function exchangeStorageKey() {
+  return shopStore.info?.id ? `lime_pending_exchanges:${shopStore.info.id}` : null
+}
+
+function readPendingExchanges(key) {
+  if (!key) return {}
+  if (exchangeMemory.has(key)) return exchangeMemory.get(key)
   try {
-    await ElMessageBox.confirm(
-      `将消耗 ${coupon.pointsPrice} 积分兑换「${coupon.name}」，兑换后发放至我的优惠券。确认兑换？`,
-      '积分兑换',
-      { type: 'warning' }
-    )
-  } catch (e) {
-    return
+    return JSON.parse(localStorage.getItem(key) || '{}') || {}
+  } catch {
+    return {}
   }
+}
+
+function syncPendingExchanges() {
+  pendingExchanges.value = readPendingExchanges(exchangeStorageKey())
+}
+
+function savePendingExchange(key, id, attempt) {
+  const pending = { ...readPendingExchanges(key) }
+  if (attempt) {
+    pending[id] = attempt
+  } else {
+    delete pending[id]
+  }
+  try {
+    localStorage.setItem(key, JSON.stringify(pending))
+    exchangeMemory.delete(key)
+  } catch {
+    exchangeMemory.set(key, pending)
+  }
+  if (key === exchangeStorageKey()) pendingExchanges.value = pending
+}
+
+function clearPendingExchange(key, attempt) {
+  if (readPendingExchanges(key)[attempt.id]?.requestId === attempt.requestId) {
+    savePendingExchange(key, attempt.id, null)
+  }
+}
+
+async function handleExchange(coupon) {
+  const key = exchangeStorageKey()
+  if (!shopStore.token || !key || exchangingId.value !== null) return
   exchangingId.value = coupon.id
   try {
-    await exchangeCoupon(coupon.id)
-    ElMessage.success('兑换成功，优惠券已发放到「我的优惠券」')
-    await shopStore.fetchMe()
-    coupons.value = await getExchangeCoupons()
+    const exchange = () => submitExchange(key, coupon)
+    const locks = globalThis.navigator?.locks
+    if (locks) {
+      await locks.request(key, exchange)
+    } else {
+      await exchange()
+    }
   } finally {
     exchangingId.value = null
+  }
+}
+
+async function submitExchange(key, coupon) {
+  const stored = readPendingExchanges(key)[coupon.id]
+  // 当前按钮来自已刷新的待确认列表时，保留原请求号以防另一页刚完成它。
+  const attempt = stored || (coupon.requestId && coupon) || {
+    id: coupon.id, name: coupon.name, expectedPoints: coupon.pointsPrice, requestId: newCartRevision()
+  }
+  if (!stored && !coupon.requestId) {
+    try {
+      await ElMessageBox.confirm(
+        `将消耗 ${attempt.expectedPoints} 积分兑换「${attempt.name}」，兑换后发放至我的优惠券。确认兑换？`,
+        '积分兑换',
+        { type: 'warning' }
+      )
+    } catch {
+      return
+    }
+  }
+  if (!shopStore.token || key !== exchangeStorageKey()) return
+  savePendingExchange(key, coupon.id, attempt)
+  try {
+    await exchangeCoupon(coupon.id, attempt.expectedPoints, attempt.requestId)
+    clearPendingExchange(key, attempt)
+    ElMessage.success('兑换成功，优惠券已发放到「我的优惠券」')
+    if (key === exchangeStorageKey()) await shopStore.fetchMe()
+  } catch (error) {
+    if (error.businessRejected) clearPendingExchange(key, attempt)
+  } finally {
+    if (key === exchangeStorageKey()) {
+      coupons.value = await getExchangeCoupons().catch(() => coupons.value)
+    }
   }
 }
 </script>
@@ -381,4 +505,19 @@ async function handleExchange(coupon) {
     grid-template-columns: repeat(2, 1fr);
   }
 }
+
+.points-header { background: var(--pine); border-radius: var(--radius-panel); }
+.points-header .ph-copy h1 { color: var(--paper); }
+.ex-card, .record-card, .rule-card { min-width: 0; border: 1px solid var(--line); box-shadow: none; }
+.ex-footer { flex-wrap: wrap; }
+@media (max-width: 620px) {
+  .points-header { display: grid; gap: 14px; padding: 16px; }
+  .balance-card { min-width: 0; margin: 0; }
+  .coupon-grid { gap: 8px; }
+  .ex-card { padding: 10px; }
+  .ex-footer .el-button { width: 100%; }
+  .record-card { padding: 10px; }
+}
+
+.coupon-grid > :is(.load-state, .el-empty) { grid-column: 1 / -1; }
 </style>

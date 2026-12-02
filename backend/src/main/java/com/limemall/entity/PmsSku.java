@@ -25,6 +25,9 @@ public class PmsSku {
     @TableField(exist = false)
     private BigDecimal flashPrice;
 
+    @TableField(exist = false)
+    private Long flashEndEpochMs;
+
     /** 所属商品ID */
     private Long productId;
 

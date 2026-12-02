@@ -17,6 +17,7 @@ import com.limemall.vo.ChatSessionVO;
 import com.limemall.websocket.ChatWebSocketHandler;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
 
@@ -59,26 +60,42 @@ public class ChatService {
     // 会员端
     // ==================================================================
 
-    /** 会员端当前会话与消息（拉取即把客服发来的消息标记已读） */
+    /** 会员端当前会话与最近一页消息。 */
     public Map<String, Object> memberCurrent(Long memberId) {
         Map<String, Object> data = new HashMap<>();
-        UmsChatSession session = findOpenSession(memberId);
+        UmsChatSession session = findOpenSession(memberId, false);
+        if (session == null) {
+            session = sessionMapper.selectOne(new LambdaQueryWrapper<UmsChatSession>()
+                    .eq(UmsChatSession::getMemberId, memberId)
+                    .eq(UmsChatSession::getStatus, SESSION_ENDED)
+                    .orderByDesc(UmsChatSession::getId).last("LIMIT 1"));
+        }
         if (session == null) {
             data.put("session", null);
             data.put("messages", List.of());
             return data;
         }
-        markRead(session.getId(), FROM_ADMIN);
         data.put("session", buildSessionVO(session));
-        data.put("messages", lastMessages(session.getId()));
+        data.put("messages", readMessages(session.getId(), null, FROM_ADMIN));
         return data;
     }
 
+    public List<UmsChatMessage> memberMessages(Long memberId, Long sessionId, Long beforeId) {
+        UmsChatSession session = loadSession(sessionId);
+        if (!memberId.equals(session.getMemberId())) {
+            throw new BusinessException("会话不存在");
+        }
+        return readMessages(sessionId, beforeId, FROM_ADMIN);
+    }
+
     /** 会员发送消息：无进行中会话则自动创建（待接入） */
-    @Transactional
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public void memberSend(Long memberId, String content) {
         String text = validateContent(content);
-        UmsChatSession session = findOpenSession(memberId);
+        if (memberMapper.lockById(memberId) == null) {
+            throw new BusinessException("会员不存在");
+        }
+        UmsChatSession session = findOpenSession(memberId, true);
         if (session == null) {
             session = new UmsChatSession();
             session.setMemberId(memberId);
@@ -115,9 +132,9 @@ public class ChatService {
         Map<Long, UmsMember> memberMap = memberMapper.selectBatchIds(
                         records.stream().map(UmsChatSession::getMemberId).distinct().toList())
                 .stream().collect(Collectors.toMap(UmsMember::getId, Function.identity()));
-        Map<Long, UmsAdmin> agentMap = adminMapper.selectBatchIds(
-                        records.stream().map(UmsChatSession::getAgentId)
-                                .filter(java.util.Objects::nonNull).distinct().toList())
+        List<Long> agentIds = records.stream().map(UmsChatSession::getAgentId)
+                .filter(java.util.Objects::nonNull).distinct().toList();
+        Map<Long, UmsAdmin> agentMap = agentIds.isEmpty() ? Map.of() : adminMapper.selectBatchIds(agentIds)
                 .stream().collect(Collectors.toMap(UmsAdmin::getId, Function.identity()));
         Map<Long, UmsChatMessage> lastMessageMap = messageMapper.selectList(
                         new LambdaQueryWrapper<UmsChatMessage>()
@@ -156,28 +173,28 @@ public class ChatService {
         return PageResult.of(page, vos);
     }
 
-    /** 会话消息记录：任何具有查看权限的管理员可看；接待客服查看时标记会员消息已读 */
-    public List<UmsChatMessage> agentMessages(Long adminId, Long sessionId) {
-        UmsChatSession session = loadSession(sessionId);
-        if (adminId != null && adminId.equals(session.getAgentId())) {
-            markRead(sessionId, FROM_MEMBER);
-        }
-        return lastMessages(sessionId);
+    public ChatSessionVO sessionDetail(Long sessionId) {
+        return buildSessionVO(loadSession(sessionId));
     }
 
-    /** 接入会话：CAS 抢占（agent_id 为空 → 我），防止多个客服同时接待 */
+    /** 接待客服查看消息时，只标记此次返回的会员消息。 */
+    public List<UmsChatMessage> agentMessages(Long adminId, Long sessionId, Long beforeId) {
+        UmsChatSession session = loadSession(sessionId);
+        Integer fromType = adminId != null && adminId.equals(session.getAgentId()) ? FROM_MEMBER : null;
+        return readMessages(sessionId, beforeId, fromType);
+    }
+
+    /** 接入尚无有效客服的会话，防止多个客服同时接待。 */
     @Transactional
     public void claim(Long adminId, Long sessionId) {
+        if (adminMapper.lockActiveById(adminId) == null) {
+            throw new BusinessException("客服账号不可用");
+        }
         UmsChatSession session = loadSession(sessionId);
         if (session.getStatus() != SESSION_OPEN) {
             throw new BusinessException("会话已结束，无法接入");
         }
-        int affected = sessionMapper.update(null, new LambdaUpdateWrapper<UmsChatSession>()
-                .set(UmsChatSession::getAgentId, adminId)
-                .set(UmsChatSession::getAssignTime, LocalDateTime.now())
-                .eq(UmsChatSession::getId, sessionId)
-                .isNull(UmsChatSession::getAgentId)
-                .eq(UmsChatSession::getStatus, SESSION_OPEN));
+        int affected = sessionMapper.claimAvailable(sessionId, adminId, LocalDateTime.now());
         if (affected == 0) {
             throw new BusinessException("该会话已被其他客服接入");
         }
@@ -212,7 +229,10 @@ public class ChatService {
     @Transactional
     public void agentSend(Long adminId, Long sessionId, String content) {
         String text = validateContent(content);
-        UmsChatSession session = loadSession(sessionId);
+        UmsChatSession session = sessionMapper.lockById(sessionId);
+        if (session == null) {
+            throw new BusinessException("会话不存在");
+        }
         if (session.getStatus() != SESSION_OPEN) {
             throw new BusinessException("会话已结束，无法回复");
         }
@@ -230,12 +250,12 @@ public class ChatService {
     // 私有方法
     // ==================================================================
 
-    private UmsChatSession findOpenSession(Long memberId) {
+    private UmsChatSession findOpenSession(Long memberId, boolean lock) {
         return sessionMapper.selectOne(new LambdaQueryWrapper<UmsChatSession>()
                 .eq(UmsChatSession::getMemberId, memberId)
                 .eq(UmsChatSession::getStatus, SESSION_OPEN)
                 .orderByDesc(UmsChatSession::getId)
-                .last("LIMIT 1"));
+                .last(lock ? "LIMIT 1 FOR UPDATE" : "LIMIT 1"));
     }
 
     private UmsChatSession loadSession(Long sessionId) {
@@ -257,21 +277,25 @@ public class ChatService {
         messageMapper.insert(message);
     }
 
-    /** 标记某会话中「指定发送方」的消息为已读 */
-    private void markRead(Long sessionId, int fromType) {
-        messageMapper.update(null, new LambdaUpdateWrapper<UmsChatMessage>()
-                .set(UmsChatMessage::getIsRead, 1)
-                .eq(UmsChatMessage::getSessionId, sessionId)
-                .eq(UmsChatMessage::getFromType, fromType)
-                .eq(UmsChatMessage::getIsRead, 0));
-    }
-
-    private List<UmsChatMessage> lastMessages(Long sessionId) {
+    private List<UmsChatMessage> readMessages(Long sessionId, Long beforeId, Integer markFromType) {
         List<UmsChatMessage> messages = messageMapper.selectList(
                 new LambdaQueryWrapper<UmsChatMessage>()
                         .eq(UmsChatMessage::getSessionId, sessionId)
+                        .lt(beforeId != null, UmsChatMessage::getId, beforeId)
                         .orderByDesc(UmsChatMessage::getId)
                         .last("LIMIT " + HISTORY_LIMIT));
+        if (markFromType != null) {
+            List<UmsChatMessage> unread = messages.stream()
+                    .filter(message -> markFromType.equals(message.getFromType()) && message.getIsRead() == 0)
+                    .toList();
+            if (!unread.isEmpty()) {
+                messageMapper.update(null, new LambdaUpdateWrapper<UmsChatMessage>()
+                        .set(UmsChatMessage::getIsRead, 1)
+                        .in(UmsChatMessage::getId, unread.stream().map(UmsChatMessage::getId).toList())
+                        .eq(UmsChatMessage::getIsRead, 0));
+                unread.forEach(message -> message.setIsRead(1));
+            }
+        }
         Collections.reverse(messages);
         return messages;
     }
@@ -300,14 +324,18 @@ public class ChatService {
                 vo.setMemberLevel(member.getLevel());
                 vo.setMemberUserNo(member.getUserNo());
         }
-        vo.setAgentId(session.getAgentId());
-        if (session.getAgentId() != null) {
-            UmsAdmin agent = adminMapper.selectById(session.getAgentId());
+        Long agentId = session.getAgentId();
+        if (agentId != null && session.getStatus() == SESSION_OPEN) {
+            agentId = sessionMapper.selectEligibleAgentId(session.getId(), agentId);
+        }
+        vo.setAgentId(agentId);
+        if (agentId != null) {
+            UmsAdmin agent = adminMapper.selectById(agentId);
             vo.setAgentNickname(agent == null ? null : agent.getNickname());
         }
         vo.setStatus(session.getStatus());
         vo.setCreateTime(session.getCreateTime());
-        vo.setAssignTime(session.getAssignTime());
+        vo.setAssignTime(agentId == null ? null : session.getAssignTime());
         vo.setEndTime(session.getEndTime());
         return vo;
     }

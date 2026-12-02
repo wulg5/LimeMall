@@ -20,6 +20,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
 
+import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
@@ -34,6 +35,8 @@ import java.util.stream.Collectors;
 @RequiredArgsConstructor
 public class CouponService {
 
+    private static final BigDecimal MAX_EXCHANGE_AMOUNT = BigDecimal.valueOf(Integer.MAX_VALUE, 2);
+
     private final SmsCouponMapper couponMapper;
     private final SmsCouponMemberMapper couponMemberMapper;
     private final UmsMemberMapper memberMapper;
@@ -46,6 +49,13 @@ public class CouponService {
                 .eq(status != null, SmsCoupon::getStatus, status)
                 .orderByDesc(SmsCoupon::getId);
         Page<SmsCoupon> page = couponMapper.selectPage(new Page<>(pageNum, pageSize), wrapper);
+        for (SmsCoupon coupon : page.getRecords()) {
+            if (coupon.getType() == 2) {
+                coupon.setPointsPrice(0);
+            } else if (coupon.getPointsPrice() > 0 && coupon.getAmount().compareTo(MAX_EXCHANGE_AMOUNT) <= 0) {
+                coupon.setPointsPrice(exchangeCost(coupon.getAmount()));
+            }
+        }
         return PageResult.of(page);
     }
 
@@ -73,8 +83,14 @@ public class CouponService {
         if (dto.getTotalCount() < existing.getReceiveCount()) {
             throw new BusinessException("发行总量不能小于已领取数量（" + existing.getReceiveCount() + "）");
         }
-        applyDto(existing, dto);
-        couponMapper.updateById(existing);
+        SmsCoupon changes = new SmsCoupon();
+        applyDto(changes, dto);
+        int updated = couponMapper.update(changes, new LambdaUpdateWrapper<SmsCoupon>()
+                .eq(SmsCoupon::getId, dto.getId())
+                .le(SmsCoupon::getReceiveCount, dto.getTotalCount()));
+        if (updated == 0) {
+            throw new BusinessException("已领取数量已变化，请刷新后重新编辑");
+        }
     }
 
     /** 上线/下线优惠券 */
@@ -138,6 +154,7 @@ public class CouponService {
                 .eq(SmsCoupon::getStatus, 1)
                 .le(SmsCoupon::getStartTime, now)
                 .ge(SmsCoupon::getEndTime, now)
+                .and(w -> w.eq(SmsCoupon::getType, 2).or().eq(SmsCoupon::getPointsPrice, 0))
                 .apply("receive_count < total_count")
                 .orderByDesc(SmsCoupon::getId));
         Map<Long, Long> myReceived = couponMemberMapper.selectList(
@@ -167,10 +184,14 @@ public class CouponService {
      */
     @Transactional
     public void receive(Long memberId, Long couponId) {
+        memberMapper.lockById(memberId);
         SmsCoupon coupon = couponMapper.selectById(couponId);
         LocalDateTime now = LocalDateTime.now();
         if (coupon == null || coupon.getStatus() != 1) {
             throw new BusinessException("优惠券不存在或已停止发放");
+        }
+        if (coupon.getType() == 1 && coupon.getPointsPrice() > 0) {
+            throw new BusinessException("该优惠券仅限积分兑换");
         }
         if (now.isBefore(coupon.getStartTime()) || now.isAfter(coupon.getEndTime())) {
             throw new BusinessException("不在优惠券领取时间内");
@@ -184,6 +205,10 @@ public class CouponService {
         int affected = couponMapper.update(null, new LambdaUpdateWrapper<SmsCoupon>()
                 .setSql("receive_count = receive_count + 1")
                 .eq(SmsCoupon::getId, couponId)
+                .and(w -> w.eq(SmsCoupon::getType, 2).or().eq(SmsCoupon::getPointsPrice, 0))
+                .eq(SmsCoupon::getStatus, 1)
+                .le(SmsCoupon::getStartTime, now)
+                .ge(SmsCoupon::getEndTime, now)
                 .apply("receive_count < total_count"));
         if (affected == 0) {
             throw new BusinessException("优惠券已被领完");
@@ -226,25 +251,26 @@ public class CouponService {
             vo.setEndTime(coupon.getEndTime());
             // 未使用但已过期 → 展示为已过期
             int status = record.getStatus();
-            if (status == 0 && coupon.getEndTime().isBefore(now)) {
-                status = 2;
+            if (status == 0 && !isUsableNow(coupon, now)) {
+                status = coupon.getEndTime().isBefore(now) ? 2 : 3;
             }
             vo.setStatus(status);
             return vo;
         }).filter(vo -> vo != null).toList();
     }
 
-    /**
-     * 积分商城：可兑换优惠券列表（仅限 status=1 且在有效期内、设置了积分价的券）。
-     */
+    /** 积分商城只列出已开启积分兑换的有效满减券。 */
     public List<PortalCouponVO> exchangeList() {
         LocalDateTime now = LocalDateTime.now();
         List<SmsCoupon> coupons = couponMapper.selectList(new LambdaQueryWrapper<SmsCoupon>()
                 .eq(SmsCoupon::getStatus, 1)
                 .gt(SmsCoupon::getPointsPrice, 0)
+                .eq(SmsCoupon::getType, 1)
+                .le(SmsCoupon::getAmount, MAX_EXCHANGE_AMOUNT)
                 .le(SmsCoupon::getStartTime, now)
                 .ge(SmsCoupon::getEndTime, now)
-                .orderByAsc(SmsCoupon::getPointsPrice));
+                .apply("receive_count < total_count")
+                .orderByAsc(SmsCoupon::getAmount, SmsCoupon::getId));
         return coupons.stream().map(coupon -> {
             PortalCouponVO vo = new PortalCouponVO();
             vo.setId(coupon.getId());
@@ -255,7 +281,7 @@ public class CouponService {
             vo.setStartTime(coupon.getStartTime());
             vo.setEndTime(coupon.getEndTime());
             vo.setRemaining(coupon.getTotalCount() - coupon.getReceiveCount());
-            vo.setPointsPrice(coupon.getPointsPrice());
+            vo.setPointsPrice(exchangeCost(coupon.getAmount()));
             vo.setReceived(false);
             return vo;
         }).toList();
@@ -270,11 +296,24 @@ public class CouponService {
      * - 全程同一事务，任一步失败自动回滚。
      */
     @Transactional
-    public void exchange(Long memberId, Long couponId) {
+    public void exchange(Long memberId, Long couponId, Integer expectedPoints, String requestId) {
+        if (requestId == null || !requestId.matches("[0-9a-f]{32}")) {
+            throw new BusinessException("兑换请求号无效，请刷新后重试");
+        }
+        UmsMember member = memberMapper.lockById(memberId);
+        SmsCouponMember previous = couponMemberMapper.selectOne(new LambdaQueryWrapper<SmsCouponMember>()
+                .eq(SmsCouponMember::getMemberId, memberId)
+                .eq(SmsCouponMember::getExchangeRequestId, requestId));
+        if (previous != null) {
+            if (!couponId.equals(previous.getCouponId())) {
+                throw new BusinessException("该兑换请求号已用于其他优惠券");
+            }
+            return;
+        }
         SmsCoupon coupon = couponMapper.selectById(couponId);
         LocalDateTime now = LocalDateTime.now();
-        if (coupon == null || coupon.getStatus() != 1
-                || coupon.getPointsPrice() == null || coupon.getPointsPrice() <= 0) {
+        if (coupon == null || coupon.getStatus() != 1 || coupon.getType() != 1
+                || coupon.getPointsPrice() <= 0) {
             throw new BusinessException("该优惠券不支持积分兑换");
         }
         if (now.isBefore(coupon.getStartTime()) || now.isAfter(coupon.getEndTime())) {
@@ -286,16 +325,20 @@ public class CouponService {
         if (myCount >= coupon.getPerLimit()) {
             throw new BusinessException("已达到该券兑换上限");
         }
-        int deducted = memberMapper.update(null, new LambdaUpdateWrapper<UmsMember>()
-                .setSql("points = points - " + coupon.getPointsPrice())
-                .eq(UmsMember::getId, memberId)
-                .ge(UmsMember::getPoints, coupon.getPointsPrice()));
-        if (deducted == 0) {
-            throw new BusinessException("积分不足");
+        int points = exchangeCost(coupon.getAmount());
+        if (!Integer.valueOf(points).equals(expectedPoints)) {
+            throw new BusinessException("兑换所需积分已变化，请刷新并确认后重试");
         }
+        pointsLedgerService.deduct(member, points, "积分兑换：" + coupon.getName(), now);
         int stock = couponMapper.update(null, new LambdaUpdateWrapper<SmsCoupon>()
                 .setSql("receive_count = receive_count + 1")
                 .eq(SmsCoupon::getId, couponId)
+                .eq(SmsCoupon::getType, 1)
+                .eq(SmsCoupon::getAmount, coupon.getAmount())
+                .gt(SmsCoupon::getPointsPrice, 0)
+                .eq(SmsCoupon::getStatus, 1)
+                .le(SmsCoupon::getStartTime, now)
+                .ge(SmsCoupon::getEndTime, now)
                 .apply("receive_count < total_count"));
         if (stock == 0) {
             throw new BusinessException("优惠券已被兑完");
@@ -305,21 +348,33 @@ public class CouponService {
         couponMember.setMemberId(memberId);
         couponMember.setStatus(0);
         couponMember.setReceiveTime(now);
+        couponMember.setExchangeRequestId(requestId);
         couponMemberMapper.insert(couponMember);
-        // 积分批次账本：按先进先出扣减，保证 12 个月滚动过期口径一致
-        pointsLedgerService.deduct(memberId, coupon.getPointsPrice(), "积分兑换：" + coupon.getName());
     }
 
     // ==================================================================
     // 私有方法
     // ==================================================================
 
+    static boolean isUsableNow(SmsCoupon coupon, LocalDateTime now) {
+        return coupon != null && coupon.getStatus() == 1
+                && !now.isBefore(coupon.getStartTime()) && !now.isAfter(coupon.getEndTime());
+    }
+
     private void validateTimeRange(CouponSaveDTO dto) {
         if (dto.getEndTime().isBefore(dto.getStartTime())) {
             throw new BusinessException("结束时间不能早于开始时间");
         }
-        if (dto.getType() == 2 && dto.getAmount().compareTo(java.math.BigDecimal.TEN) >= 0) {
+        if (dto.getType() == 2 && dto.getAmount().compareTo(BigDecimal.TEN) >= 0) {
             throw new BusinessException("折扣券折扣值应小于 10（如 9.5 表示 95 折）");
+        }
+    }
+
+    private static int exchangeCost(BigDecimal amount) {
+        try {
+            return amount.movePointRight(2).intValueExact();
+        } catch (ArithmeticException e) {
+            throw new BusinessException("积分兑换券面额超出范围或小数位超过两位");
         }
     }
 
@@ -332,6 +387,7 @@ public class CouponService {
         coupon.setPerLimit(dto.getPerLimit());
         coupon.setStartTime(dto.getStartTime());
         coupon.setEndTime(dto.getEndTime());
-        coupon.setPointsPrice(dto.getPointsPrice() == null ? 0 : dto.getPointsPrice());
+        boolean exchangeEnabled = dto.getType() == 1 && dto.getPointsPrice() != null && dto.getPointsPrice() > 0;
+        coupon.setPointsPrice(exchangeEnabled ? exchangeCost(dto.getAmount()) : 0);
     }
 }

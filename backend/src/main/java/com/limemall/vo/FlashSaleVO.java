@@ -1,5 +1,7 @@
 package com.limemall.vo;
 
+import com.limemall.common.BusinessTime;
+
 import lombok.Data;
 
 import java.math.BigDecimal;
@@ -33,4 +35,8 @@ public class FlashSaleVO {
     private BigDecimal flashPrice;
 
     private LocalDateTime endTime;
+
+    public Long getEndEpochMs() {
+        return BusinessTime.toEpochMillis(endTime);
+    }
 }

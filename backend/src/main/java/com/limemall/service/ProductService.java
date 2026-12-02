@@ -1,6 +1,12 @@
 package com.limemall.service;
 
+import com.limemall.common.BusinessTime;
+
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
+import com.baomidou.mybatisplus.core.metadata.IPage;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.limemall.common.BusinessException;
 import com.limemall.common.PageResult;
@@ -10,6 +16,7 @@ import com.limemall.entity.PmsBrand;
 import com.limemall.entity.PmsCategory;
 import com.limemall.entity.PmsProduct;
 import com.limemall.entity.PmsSku;
+import com.limemall.mapper.OmsOrderItemMapper;
 import com.limemall.mapper.PmsBrandMapper;
 import com.limemall.mapper.PmsCategoryMapper;
 import com.limemall.mapper.PmsProductMapper;
@@ -21,13 +28,16 @@ import com.limemall.util.HtmlSanitizer;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.BeanUtils;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
 
 import java.math.BigDecimal;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -47,7 +57,9 @@ import java.util.stream.Collectors;
 public class ProductService {
 
     private final PmsProductMapper productMapper;
+    private final ObjectMapper objectMapper;
     private final PmsSkuMapper skuMapper;
+    private final OmsOrderItemMapper orderItemMapper;
     private final PmsBrandMapper brandMapper;
     private final PmsCategoryMapper categoryMapper;
     private final CommentService commentService;
@@ -58,7 +70,7 @@ public class ProductService {
      */
     public PageResult<ProductVO> page(long pageNum, long pageSize, String name,
                                       Long categoryId, Long brandId, Integer publishStatus) {
-        return page(pageNum, pageSize, name, categoryId, brandId, publishStatus, null);
+        return page(pageNum, pageSize, name, categoryId, brandId, publishStatus, null, false);
     }
 
     /**
@@ -68,14 +80,23 @@ public class ProductService {
      */
     public PageResult<ProductVO> page(long pageNum, long pageSize, String name,
                                       Long categoryId, Long brandId, Integer publishStatus, String sort) {
+        return page(pageNum, pageSize, name, categoryId, brandId, publishStatus, sort, true);
+    }
+
+    private PageResult<ProductVO> page(long pageNum, long pageSize, String name, Long categoryId,
+                                       Long brandId, Integer publishStatus, String sort, boolean storefront) {
         LambdaQueryWrapper<PmsProduct> wrapper = new LambdaQueryWrapper<>();
         wrapper.like(StringUtils.hasText(name), PmsProduct::getName, name)
                 .eq(publishStatus != null, PmsProduct::getPublishStatus, publishStatus)
                 .eq(brandId != null, PmsProduct::getBrandId, brandId);
+        Boolean ascending = null;
+        if (storefront) {
+            wrapper.eq(PmsProduct::getDeleteStatus, 0);
+        }
         switch (sort == null ? "" : sort) {
             case "sales" -> wrapper.orderByDesc(PmsProduct::getSales);
-            case "priceAsc" -> wrapper.orderByAsc(PmsProduct::getPrice);
-            case "priceDesc" -> wrapper.orderByDesc(PmsProduct::getPrice);
+            case "priceAsc" -> ascending = true;
+            case "priceDesc" -> ascending = false;
             default -> wrapper.orderByDesc(PmsProduct::getSort).orderByDesc(PmsProduct::getId);
         }
         if (categoryId != null) {
@@ -91,7 +112,10 @@ public class ProductService {
                 wrapper.eq(PmsProduct::getCategoryId, categoryId);
             }
         }
-        Page<PmsProduct> page = productMapper.selectPage(new Page<>(pageNum, pageSize), wrapper);
+        Page<PmsProduct> request = new Page<>(pageNum, pageSize);
+        IPage<PmsProduct> page = storefront
+                ? productMapper.selectPageByDisplayPrice(request, wrapper, ascending, LocalDateTime.now())
+                : productMapper.selectPage(request, wrapper);
 
         // 批量装载品牌、分类名称与评分聚合，避免 N+1 查询
         Map<Long, String> brandNames = brandMapper.selectList(null).stream()
@@ -99,7 +123,6 @@ public class ProductService {
         Map<Long, String> categoryNames = categoryMapper.selectList(null).stream()
                 .collect(Collectors.toMap(PmsCategory::getId, PmsCategory::getName));
         Map<Long, ProductRatingVO> ratings = commentService.allRatings();
-        Map<Long, BigDecimal> flashPrices = flashSaleService.activeMinPriceByProduct();
 
         List<ProductVO> records = page.getRecords().stream().map(product -> {
             ProductVO vo = new ProductVO();
@@ -111,7 +134,6 @@ public class ProductService {
                 vo.setAvgRating(rating.getAvgRating());
                 vo.setCommentCount(rating.getCommentCount());
             }
-            vo.setFlashPrice(flashPrices.get(product.getId()));
             return vo;
         }).toList();
         return PageResult.of(page, records);
@@ -142,12 +164,14 @@ public class ProductService {
             com.limemall.entity.SmsFlashSale flash = flashMap.get(sku.getId());
             if (flash != null) {
                 sku.setFlashPrice(flash.getFlashPrice());
+                sku.setFlashEndEpochMs(BusinessTime.toEpochMillis(flash.getEndTime()));
             }
         });
         vo.setSkus(skus);
         ProductRatingVO rating = commentService.ratingOf(id);
         vo.setAvgRating(rating.getAvgRating());
         vo.setCommentCount(rating.getCommentCount());
+        vo.setServerTimeEpochMs(System.currentTimeMillis());
         return vo;
     }
 
@@ -182,10 +206,7 @@ public class ProductService {
         product.setStock(calcTotalStock(dto));
         productMapper.insert(product);
 
-        int index = 1;
-        for (SkuItemDTO skuDto : dto.getSkus()) {
-            insertSku(product.getId(), index++, skuDto);
-        }
+        insertSkus(product.getId(), dto.getSkus(), dto.getSkus(), 1);
     }
 
     /**
@@ -196,47 +217,63 @@ public class ProductService {
         if (dto.getId() == null) {
             throw new BusinessException("缺少商品ID");
         }
+        productMapper.lockById(dto.getId());
         PmsProduct product = productMapper.selectById(dto.getId());
         if (product == null) {
             throw new BusinessException("商品不存在或已删除");
         }
         validateCategory(dto.getCategoryId());
         applyDto(product, dto);
-        productMapper.updateById(product);
+        productMapper.update(product, new LambdaUpdateWrapper<PmsProduct>()
+                .eq(PmsProduct::getId, product.getId())
+                .set(dto.isBrandIdProvided() && dto.getBrandId() == null, PmsProduct::getBrandId, null)
+                .set(dto.isOriginalPriceProvided() && dto.getOriginalPrice() == null, PmsProduct::getOriginalPrice, null));
 
         List<PmsSku> existing = skuMapper.selectList(new LambdaQueryWrapper<PmsSku>()
                 .eq(PmsSku::getProductId, dto.getId()));
+        Map<Long, PmsSku> existingById = existing.stream()
+                .collect(Collectors.toMap(PmsSku::getId, Function.identity()));
         Set<Long> incomingIds = dto.getSkus().stream()
                 .map(SkuItemDTO::getId)
                 .filter(Objects::nonNull)
                 .collect(Collectors.toSet());
-        // 删除本次未提交的 SKU
-        for (PmsSku sku : existing) {
-            if (!incomingIds.contains(sku.getId())) {
-                skuMapper.deleteById(sku.getId());
-            }
+        List<Long> removedIds = existing.stream().map(PmsSku::getId)
+                .filter(id -> !incomingIds.contains(id)).toList();
+        requireRemovableSkus(removedIds);
+        List<Long> changedSpecs = dto.getSkus().stream()
+                .filter(sku -> existingById.containsKey(sku.getId()))
+                .filter(sku -> !sameSpecs(existingById.get(sku.getId()).getSpecs(), sku.getSpecs()))
+                .map(SkuItemDTO::getId).toList();
+        if (hasRestorableSku(changedSpecs)) {
+            throw new BusinessException("有未完结订单或可退货订单引用该规格，暂时无法修改规格属性");
         }
-        int index = existing.size() + 1;
+        flashSaleService.disableForSkus(removedIds);
+        removedIds.forEach(skuMapper::deleteById);
         for (SkuItemDTO skuDto : dto.getSkus()) {
-            if (skuDto.getId() != null) {
-                boolean belongs = existing.stream().anyMatch(sku -> sku.getId().equals(skuDto.getId()));
-                if (!belongs) {
-                    throw new BusinessException("存在不属于该商品的 SKU，请刷新后重试");
-                }
-                PmsSku update = new PmsSku();
-                update.setId(skuDto.getId());
-                update.setSpecs(skuDto.getSpecs());
-                update.setPrice(skuDto.getPrice());
-                update.setStock(skuDto.getStock());
-                update.setPic(skuDto.getPic());
-                if (StringUtils.hasText(skuDto.getSkuCode())) {
-                    update.setSkuCode(skuDto.getSkuCode());
-                }
-                skuMapper.updateById(update);
-            } else {
-                insertSku(product.getId(), index++, skuDto);
+            if (skuDto.getId() == null) {
+                continue;
             }
+            PmsSku current = existingById.get(skuDto.getId());
+            if (current == null) {
+                throw new BusinessException("存在不属于该商品的 SKU，请刷新后重试");
+            }
+            if (skuDto.getStock() != null && skuDto.getExpectedStock() != null
+                    && !Objects.equals(current.getStock(), skuDto.getExpectedStock())) {
+                throw new BusinessException("SKU 库存已变化，请刷新后重新调整");
+            }
+            PmsSku update = new PmsSku();
+            update.setId(current.getId());
+            update.setSpecs(skuDto.getSpecs());
+            update.setPrice(skuDto.getPrice());
+            update.setStock(skuDto.getStock());
+            update.setPic(skuDto.getPic());
+            if (StringUtils.hasText(skuDto.getSkuCode())) {
+                update.setSkuCode(skuDto.getSkuCode());
+            }
+            skuMapper.updateById(update);
         }
+        List<SkuItemDTO> newSkus = dto.getSkus().stream().filter(sku -> sku.getId() == null).toList();
+        insertSkus(product.getId(), newSkus, dto.getSkus(), existing.size() + 1);
         recalcProductStat(product.getId());
     }
 
@@ -269,10 +306,16 @@ public class ProductService {
      */
     @Transactional
     public void delete(Long id) {
+        productMapper.lockById(id);
         PmsProduct product = productMapper.selectById(id);
         if (product == null) {
             throw new BusinessException("商品不存在或已删除");
         }
+        List<Long> skuIds = skuMapper.selectList(new LambdaQueryWrapper<PmsSku>()
+                        .select(PmsSku::getId).eq(PmsSku::getProductId, id))
+                .stream().map(PmsSku::getId).toList();
+        requireRemovableSkus(skuIds);
+        flashSaleService.disableForSkus(skuIds);
         productMapper.deleteById(id);
         skuMapper.delete(new LambdaQueryWrapper<PmsSku>().eq(PmsSku::getProductId, id));
     }
@@ -280,6 +323,7 @@ public class ProductService {
     /**
      * 调整 SKU 库存并重算商品总库存。
      */
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public void updateSkuStock(Long skuId, Integer stock) {
         if (stock == null || stock < 0) {
             throw new BusinessException("库存不能为负数");
@@ -288,16 +332,44 @@ public class ProductService {
         if (sku == null) {
             throw new BusinessException("SKU 不存在");
         }
+        productMapper.lockById(sku.getProductId());
         PmsSku update = new PmsSku();
         update.setId(skuId);
         update.setStock(stock);
-        skuMapper.updateById(update);
+        if (skuMapper.updateById(update) == 0) {
+            throw new BusinessException("SKU 不存在");
+        }
         recalcProductStat(sku.getProductId());
     }
 
     // ------------------------------------------------------------------
     // 私有方法
     // ------------------------------------------------------------------
+
+    private void requireRemovableSkus(List<Long> skuIds) {
+        if (hasRestorableSku(skuIds)) {
+            throw new BusinessException("有未完结订单或可退货订单引用该规格，暂时无法删除");
+        }
+    }
+
+    private boolean hasRestorableSku(List<Long> skuIds) {
+        return !skuIds.isEmpty()
+                && orderItemMapper.hasRestorableSku(skuIds, LocalDateTime.now().minusDays(OrderService.RETURN_DAYS));
+    }
+
+    private boolean sameSpecs(String existing, String incoming) {
+        if (Objects.equals(existing, incoming)) {
+            return true;
+        }
+        if (existing == null || incoming == null) {
+            return false;
+        }
+        try {
+            return Objects.equals(objectMapper.readTree(existing), objectMapper.readTree(incoming));
+        } catch (JsonProcessingException e) {
+            return false;
+        }
+    }
 
     private void validateCategory(Long categoryId) {
         PmsCategory category = categoryMapper.selectById(categoryId);
@@ -324,15 +396,29 @@ public class ProductService {
         product.setPublishStatus(dto.getPublishStatus());
     }
 
-    private void insertSku(Long productId, int index, SkuItemDTO dto) {
+    private void insertSkus(Long productId, List<SkuItemDTO> newSkus, List<SkuItemDTO> allSkus, int nextIndex) {
+        Set<String> reservedCodes = allSkus.stream().map(SkuItemDTO::getSkuCode)
+                .filter(StringUtils::hasText).map(code -> code.toUpperCase(Locale.ROOT))
+                .collect(Collectors.toSet());
+        for (SkuItemDTO sku : newSkus) {
+            String code = sku.getSkuCode();
+            if (!StringUtils.hasText(code)) {
+                do {
+                    code = String.format(Locale.ROOT, "SKU-%04d-%02d", productId, nextIndex++);
+                } while (reservedCodes.contains(code) || skuMapper.exists(
+                        new LambdaQueryWrapper<PmsSku>().eq(PmsSku::getSkuCode, code)));
+            }
+            insertSku(productId, code, sku);
+        }
+    }
+
+    private void insertSku(Long productId, String code, SkuItemDTO dto) {
         PmsSku sku = new PmsSku();
         sku.setProductId(productId);
-        sku.setSkuCode(StringUtils.hasText(dto.getSkuCode())
-                ? dto.getSkuCode()
-                : String.format("SKU-%04d-%02d", productId, index));
+        sku.setSkuCode(code);
         sku.setSpecs(dto.getSpecs());
         sku.setPrice(dto.getPrice());
-        sku.setStock(dto.getStock());
+        sku.setStock(requireNewSkuStock(dto));
         sku.setSales(0);
         sku.setPic(dto.getPic());
         skuMapper.insert(sku);
@@ -362,6 +448,13 @@ public class ProductService {
     }
 
     private int calcTotalStock(ProductSaveDTO dto) {
-        return dto.getSkus().stream().mapToInt(SkuItemDTO::getStock).sum();
+        return dto.getSkus().stream().mapToInt(ProductService::requireNewSkuStock).sum();
+    }
+
+    private static int requireNewSkuStock(SkuItemDTO sku) {
+        if (sku.getStock() == null) {
+            throw new BusinessException("请填写新增 SKU 的库存");
+        }
+        return sku.getStock();
     }
 }

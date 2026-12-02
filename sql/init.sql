@@ -209,6 +209,9 @@ CREATE TABLE `oms_order` (
   `id`               BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键ID',
   `order_sn`         VARCHAR(32)  NOT NULL COMMENT '订单编号',
   `member_id`        BIGINT UNSIGNED NOT NULL COMMENT '会员ID',
+  `checkout_request_id` CHAR(32) DEFAULT NULL COMMENT '结算请求号',
+  `payment_check_time` DATETIME DEFAULT NULL COMMENT '已发起支付的最近查单时间',
+  `payment_profile_id` VARCHAR(64) DEFAULT NULL COMMENT '原支付渠道配置编号',
   `total_amount`     DECIMAL(10,2) NOT NULL COMMENT '商品总额',
   `coupon_amount`    DECIMAL(10,2) NOT NULL DEFAULT 0.00 COMMENT '优惠券抵扣金额',
   `freight_amount`   DECIMAL(10,2) NOT NULL DEFAULT 0.00 COMMENT '运费',
@@ -229,6 +232,8 @@ CREATE TABLE `oms_order` (
   `update_time`      DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
   PRIMARY KEY (`id`),
   UNIQUE KEY `uk_order_sn` (`order_sn`),
+  UNIQUE KEY `uk_member_checkout_request` (`member_id`, `checkout_request_id`),
+  KEY `idx_payment_check` (`status`, `payment_check_time`, `id`),
   KEY `idx_member` (`member_id`),
   KEY `idx_status` (`status`),
   KEY `idx_create_time` (`create_time`)
@@ -266,7 +271,7 @@ CREATE TABLE `oms_order_return` (
   `reason`      VARCHAR(255) NOT NULL COMMENT '退款原因',
   `description` VARCHAR(500) DEFAULT NULL COMMENT '问题描述',
   `amount`      DECIMAL(10,2) NOT NULL COMMENT '退款金额',
-  `status`      TINYINT      NOT NULL DEFAULT 0 COMMENT '审核状态：0待审核 1已通过 2已拒绝',
+  `status`      TINYINT      NOT NULL DEFAULT 0 COMMENT '审核状态：0待审核 1历史审核通过 2已拒绝 3退款处理中 4已退款 5待退货入库',
   `handle_note` VARCHAR(255) DEFAULT NULL COMMENT '审核备注',
   `handle_time` DATETIME     DEFAULT NULL COMMENT '审核时间',
   `create_time` DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '申请时间',
@@ -312,8 +317,10 @@ CREATE TABLE `sms_coupon_member` (
   `order_id`     BIGINT UNSIGNED DEFAULT NULL COMMENT '使用订单ID',
   `receive_time` DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '领取时间',
   `use_time`     DATETIME     DEFAULT NULL COMMENT '使用时间',
+  `exchange_request_id` CHAR(32) CHARACTER SET ascii COLLATE ascii_bin DEFAULT NULL COMMENT '积分兑换请求号',
   PRIMARY KEY (`id`),
   KEY `idx_member` (`member_id`),
+  UNIQUE KEY `uk_member_exchange_request` (`member_id`, `exchange_request_id`),
   KEY `idx_coupon` (`coupon_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='会员优惠券表';
 
@@ -369,6 +376,7 @@ CREATE TABLE `pms_comment` (
   `member_level`    TINYINT NOT NULL DEFAULT 1 COMMENT '会员等级（快照）',
   `rating`          TINYINT NOT NULL COMMENT '评分 1-5',
   `content`         VARCHAR(500) NOT NULL COMMENT '评价内容（纯文本）',
+  `hidden`          TINYINT NOT NULL DEFAULT 0 COMMENT '0公开，1后台隐藏',
   `create_time`     DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '评价时间',
   PRIMARY KEY (`id`),
   UNIQUE KEY `uk_order_product` (`order_id`, `product_id`),
@@ -420,10 +428,11 @@ CREATE TABLE `ums_points_log` (
   `id`          BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键ID',
   `member_id`   BIGINT UNSIGNED NOT NULL COMMENT '会员ID',
   `amount`      INT          NOT NULL COMMENT '批次剩余积分（获取为正；流水为变动量）',
-  `type`        TINYINT      NOT NULL DEFAULT 1 COMMENT '类型：1获取批次 2消费流水 3过期流水',
+  `earned_amount` INT        DEFAULT NULL COMMENT '获取批次的原始入账积分',
+  `type`        TINYINT      NOT NULL DEFAULT 1 COMMENT '类型：1获取批次 2消费流水 3过期流水 4退款撤回流水',
   `remark`      VARCHAR(255) DEFAULT NULL COMMENT '备注（订单号/兑换说明）',
   `expire_time` DATETIME     DEFAULT NULL COMMENT '批次过期时间（获取批次专属）',
-  `status`      TINYINT      NOT NULL DEFAULT 0 COMMENT '批次状态：0有效 1已过期/已核销',
+  `status`      TINYINT      NOT NULL DEFAULT 0 COMMENT '批次状态：0有效 1已过期/已核销 2退款已撤回',
   `create_time` DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
   PRIMARY KEY (`id`),
   KEY `idx_member` (`member_id`, `type`, `status`),
@@ -485,6 +494,12 @@ CREATE TABLE `sys_config` (
   PRIMARY KEY (`id`),
   UNIQUE KEY `uk_key` (`cfg_key`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='系统参数配置（后台可视化维护）';
+
+DROP TABLE IF EXISTS alipay_channel_profile;
+CREATE TABLE alipay_channel_profile (
+    id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
+    channel_config TEXT NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='支付宝订单对应的历史渠道配置';
 
 -- =====================================================================
 -- 基础数据
@@ -756,8 +771,8 @@ UPDATE `ums_member` SET `points` = 2350 WHERE `id` = 6;
 UPDATE `ums_member` SET `points` = 2420 WHERE `id` = 10;
 
 -- 历史积分迁移为账本批次（12 个月后过期）
-INSERT INTO `ums_points_log` (`member_id`, `amount`, `type`, `remark`, `expire_time`)
-SELECT `id`, `points`, 1, '历史积分迁移', DATE_ADD(NOW(), INTERVAL 12 MONTH)
+INSERT INTO `ums_points_log` (`member_id`, `amount`, `earned_amount`, `type`, `remark`, `expire_time`)
+SELECT `id`, `points`, `points`, 1, '历史积分迁移', DATE_ADD(NOW(), INTERVAL 12 MONTH)
 FROM `ums_member` WHERE `points` > 0;
 
 -- 优惠券

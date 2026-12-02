@@ -11,10 +11,11 @@
     <div class="detail-card">
       <!-- 左侧图册 -->
       <div class="gallery">
-        <img class="main-pic" :src="currentPic || detail.mainPic || '/img/logo.svg'" :alt="detail.name" />
+        <product-image class="main-pic" :src="currentPic || detail.mainPic" :alt="isDemoProductPhoto(currentPic || detail.mainPic) ? detail.name + '的同类商品照片' : detail.name" eager />
+        <a v-if="isDemoProductPhoto(currentPic || detail.mainPic)" class="photo-credit" href="/img/demo-products/SOURCES.html">同类商品实拍示意</a>
         <div v-if="album.length > 1" class="thumbs">
-          <img v-for="pic in album" :key="pic" :src="pic"
-               :class="{ active: currentPic === pic }" @click="currentPic = pic" alt="" />
+          <button v-for="(pic, index) in album" :key="pic" type="button" :aria-label="'查看图片 ' + (index + 1)"
+                  :aria-pressed="currentPic === pic" @click="currentPic = pic"><product-image :src="pic" alt="" /></button>
         </div>
       </div>
 
@@ -29,9 +30,9 @@
         <p class="sub-title">{{ detail.subTitle }}</p>
 
         <div class="price-bar">
-          <span class="price">{{ money(selectedSku ? (selectedSku.flashPrice || selectedSku.price) : detail.price) }}</span>
+          <span class="price">{{ money(selectedSku ? skuPrice(selectedSku, nowTs) : detail.price) }}</span>
           <del v-if="detail.originalPrice">{{ money(detail.originalPrice) }}</del>
-          <span v-if="selectedSku && selectedSku.flashPrice" class="flash-badge">秒杀价</span>
+          <span v-if="selectedSku && hasFlashPrice(selectedSku, nowTs)" class="flash-badge">秒杀价</span>
           <span class="sales">已售 {{ detail.sales }} {{ detail.unit }}</span>
         </div>
 
@@ -45,24 +46,26 @@
         <div class="sku-section">
           <div class="label">选择规格</div>
           <div class="sku-list">
-            <div v-for="sku in detail.skus" :key="sku.id"
-                 class="sku-item" :class="{ active: selectedSkuId === sku.id }"
+            <button v-for="sku in detail.skus" :key="sku.id" type="button"
+                 class="sku-item" :class="{ active: selectedSkuId === sku.id }" :aria-pressed="selectedSkuId === sku.id"
                  @click="selectSku(sku)">
               <span>{{ specsToText(sku.specs) }}</span>
-              <b>{{ money(sku.flashPrice || sku.price) }}</b>
-              <em v-if="sku.flashPrice" class="sku-flash">秒杀</em>
-            </div>
+              <b>{{ money(skuPrice(sku, nowTs)) }}</b>
+              <em v-if="hasFlashPrice(sku, nowTs)" class="sku-flash">秒杀</em>
+              <span v-if="sku.stock <= 0">缺货</span>
+            </button>
           </div>
         </div>
 
         <div class="quantity-row">
           <span class="label">数量</span>
-          <el-input-number v-model="quantity" :min="1" :max="maxQuantity" />
+          <el-input-number v-model="quantity" aria-label="购买数量" :min="1" :max="maxQuantity"
+                           :precision="0" :value-on-clear="1" :disabled="!selectedSku || selectedSku.stock <= 0" />
           <span class="stock-text">库存 {{ selectedSku ? selectedSku.stock : 0 }} {{ detail.unit }}</span>
         </div>
 
         <div class="action-row">
-          <el-button size="large" class="cart-btn" :disabled="!selectedSku || selectedSku.stock <= 0"
+          <el-button size="large" class="cart-btn" :loading="adding" :disabled="!selectedSku || selectedSku.stock <= 0"
                      @click="addToCart(false)">
             <el-icon><ShoppingCart /></el-icon> 加入购物车
           </el-button>
@@ -70,7 +73,7 @@
                      @click="addToCart(true)">
             立即购买
           </el-button>
-          <el-button v-if="!selectedSku || selectedSku.stock <= 0" size="large" disabled>暂时缺货</el-button>
+          <span v-if="!selectedSku || selectedSku.stock <= 0" class="stock-text" role="status">暂时缺货</span>
         </div>
       </div>
     </div>
@@ -89,7 +92,8 @@
           综合评分 <b>{{ Number(detail.avgRating).toFixed(1) }}</b>
         </span>
       </div>
-      <template v-if="comments.length">
+      <load-state v-if="commentsLoading || commentsError" :loading="commentsLoading" :error="commentsError" @retry="loadComments" />
+      <template v-else-if="comments.length">
         <div v-for="comment in comments" :key="comment.id" class="comment-item">
           <div class="c-head">
             <el-avatar :size="26" src="/img/avatar.svg" />
@@ -100,32 +104,51 @@
           </div>
           <p class="c-content">{{ comment.content }}</p>
         </div>
-        <div v-if="commentTotal > commentPageSize" class="comments-pager">
-          <el-pagination background small layout="prev, pager, next" :total="commentTotal"
-                         v-model:current-page="commentPage" :page-size="commentPageSize"
-                         @current-change="loadComments" />
-        </div>
       </template>
       <el-empty v-else description="暂无评价，购买并确认收货后可发表评价" :image-size="80" />
+      <div v-if="commentTotal > commentPageSize" class="comments-pager">
+        <el-pagination background small layout="prev, pager, next" :total="commentTotal"
+                       v-model:current-page="commentPage" :page-size="commentPageSize"
+                       @current-change="loadComments" />
+      </div>
     </div>
   </div>
+  <load-state v-else :loading="detailLoading" :error="detailError" @retry="detailRetry++" />
 </template>
 
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import LoadState from '@/components/LoadState.vue'
+import ProductImage from '@/components/ProductImage.vue'
+import { computed, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { ShoppingCart } from '@element-plus/icons-vue'
 import { getProductComments, getProductDetail } from '@/api/portal'
 import { useCartStore } from '@/stores/cart'
 import { money, specsToText } from '@/utils/format'
+import { isDemoProductPhoto } from '@/utils/productImages'
+import { cheapestAvailableSku, hasFlashPrice, skuPrice } from '@/utils/sku'
+import { createServerClock } from '@/utils/serverClock'
 import LevelBadge from '@/components/LevelBadge.vue'
 
 const route = useRoute()
 const router = useRouter()
 const cartStore = useCartStore()
+const clock = createServerClock()
+const nowTs = ref(clock.now())
+let timer
+onMounted(() => {
+  timer = window.setInterval(() => { nowTs.value = clock.now() }, 1000)
+})
+onBeforeUnmount(() => window.clearInterval(timer))
 
 const detail = ref(null)
+const detailLoading = ref(true)
+const detailError = ref(false)
+const detailRetry = ref(0)
+const commentsLoading = ref(false)
+const commentsError = ref(false)
+const adding = ref(false)
 const selectedSkuId = ref(null)
 const quantity = ref(1)
 const currentPic = ref('')
@@ -148,23 +171,65 @@ const maxQuantity = computed(() =>
   Math.max(1, selectedSku.value ? selectedSku.value.stock : 1)
 )
 
-onMounted(async () => {
-  detail.value = await getProductDetail(route.params.id)
-  currentPic.value = detail.value.mainPic
-  // 默认选中第一个有库存的 SKU
-  const skus = detail.value.skus || []
-  const first = skus.find((sku) => sku.stock > 0) || skus[0]
-  selectedSkuId.value = first ? first.id : null
-  loadComments()
-})
+let latestCommentRequest = 0
+
+watch([() => route.params.id, () => route.query.skuId, detailRetry], async ([id, skuId], _, onCleanup) => {
+  if (!id) return
+  let active = true
+  onCleanup(() => { active = false })
+  detail.value = null
+  detailLoading.value = true
+  detailError.value = false
+  selectedSkuId.value = null
+  quantity.value = 1
+  comments.value = []
+  commentTotal.value = 0
+  commentPage.value = 1
+  latestCommentRequest++
+  try {
+    const product = await getProductDetail(id)
+    if (!active) return
+    clock.sync(product.serverTimeEpochMs)
+    nowTs.value = clock.now()
+    detail.value = product
+    currentPic.value = product.mainPic
+    const skus = product.skus || []
+    const selected = skus.find((sku) => String(sku.id) === skuId)
+      || cheapestAvailableSku(skus, nowTs.value) || skus[0]
+    selectedSkuId.value = selected?.id ?? null
+    loadComments()
+  } catch {
+    if (active) detailError.value = true
+  } finally {
+    if (active) detailLoading.value = false
+  }
+}, { immediate: true })
 
 async function loadComments() {
-  const data = await getProductComments(route.params.id, {
-    pageNum: commentPage.value,
-    pageSize: commentPageSize
-  })
-  comments.value = data.records
-  commentTotal.value = data.total
+  const request = ++latestCommentRequest
+  const id = route.params.id
+  commentsLoading.value = true
+  commentsError.value = false
+  try {
+    const data = await getProductComments(id, {
+      pageNum: commentPage.value,
+      pageSize: commentPageSize
+    })
+    if (request === latestCommentRequest && id === route.params.id) {
+      const lastPage = Math.max(1, Math.ceil(data.total / commentPageSize))
+      if (commentPage.value > lastPage) {
+        commentPage.value = lastPage
+        await loadComments()
+        return
+      }
+      comments.value = data.records
+      commentTotal.value = data.total
+    }
+  } catch {
+    if (request === latestCommentRequest) commentsError.value = true
+  } finally {
+    if (request === latestCommentRequest) commentsLoading.value = false
+  }
 }
 
 function selectSku(sku) {
@@ -172,9 +237,13 @@ function selectSku(sku) {
   quantity.value = 1
 }
 
-function addToCart(buyNow) {
+async function addToCart(buyNow) {
   if (!selectedSku.value) {
     ElMessage.warning('请选择商品规格')
+    return
+  }
+  if (!Number.isInteger(quantity.value) || quantity.value < 1 || quantity.value > selectedSku.value.stock) {
+    ElMessage.warning('请选择库存范围内的整数数量')
     return
   }
   const item = {
@@ -183,17 +252,24 @@ function addToCart(buyNow) {
     name: detail.value.name,
     pic: selectedSku.value.pic || detail.value.mainPic,
     specs: specsToText(selectedSku.value.specs),
-    price: Number(selectedSku.value.flashPrice || selectedSku.value.price),
+    price: skuPrice(selectedSku.value, clock.now()),
     stock: selectedSku.value.stock,
-    quantity: Math.min(quantity.value, selectedSku.value.stock)
+    quantity: quantity.value
   }
   if (buyNow) {
-    cartStore.setOnly(item)
-    router.push('/shop/checkout')
+    cartStore.setBuyNow(item)
+    router.push({ path: '/shop/checkout', query: { buyNow: '1' } })
     return
   }
-  cartStore.add(item)
-  ElMessage.success('已加入购物车')
+  adding.value = true
+  try {
+    await cartStore.add(item)
+    ElMessage.success('已加入购物车')
+  } catch {
+    // 请求失败时保留当前规格，便于重试。
+  } finally {
+    adding.value = false
+  }
 }
 </script>
 
@@ -492,4 +568,26 @@ function addToCart(buyNow) {
     width: 100%;
   }
 }
+
+.detail-card { display: grid; grid-template-columns: minmax(0, .9fr) minmax(0, 1.1fr); gap: clamp(16px, 3vw, 40px); }
+.gallery { width: 100%; min-width: 0; }
+.gallery .main-pic { border-radius: 9px; aspect-ratio: 1.13; }
+.thumbs button { padding: 0; background: var(--paper); border: 2px solid transparent; border-radius: 7px; cursor: pointer; }
+.thumbs button[aria-pressed='true'] { border-color: var(--action); }
+.thumbs button img { display: block; width: 62px; height: 62px; }
+.sku-item { font: inherit; text-align: left; min-height: 42px; }
+.info { min-width: 0; }
+.info h1 { color: var(--pine); font-size: clamp(24px, 3vw, 37px); line-height: 1.2; }
+.detail-html { overflow-wrap: anywhere; }
+.detail-html :deep(img) { max-width: 100%; height: auto; }
+.action-row, .quantity-row, .comments-head, .c-head { flex-wrap: wrap; }
+.action-row .el-button { margin: 0; }
+@media (max-width: 740px) {
+  .detail-card { display: grid; grid-template-columns: minmax(0, 1fr); padding: 12px; }
+  .detail-html-card { padding: 13px; }
+  .action-row { gap: 7px; }
+  .action-row .el-button { flex: 1; min-width: 0; height: 45px; padding-inline: 8px; }
+}
+
+.photo-credit { display: inline-block; margin: 6px 1px; color: var(--muted); font-size: 12px; }
 </style>

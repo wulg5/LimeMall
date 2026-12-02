@@ -1,97 +1,157 @@
 import { defineStore } from 'pinia'
 
-const STORAGE_KEY = 'lime_cart'
+export const CART_STORAGE_KEY = 'lime_cart'
 
-function loadCart() {
-  try {
-    return JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]')
-  } catch (e) {
-    return []
+export function newCartRevision() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('')
+}
+const BUY_NOW_KEY = 'lime_buy_now'
+const CHECKOUT_HISTORY_LIMIT = 100
+
+export const legacyCartLineId = skuId => `legacy-${skuId}`
+
+function normalizeCartItem(item) {
+  return {
+    ...item,
+    lineId: item.lineId ?? legacyCartLineId(item.skuId),
+    quantity: Number.isInteger(item.quantity) && item.quantity > 0 ? item.quantity : 1
   }
 }
 
-/**
- * 购物车 Store（localStorage 持久化）。
- * 购物车属于前端态设计：由前端维护，结算时才与后端库存校验，符合 B2C 电商常见做法。
- */
+function readCart() {
+  try {
+    const value = JSON.parse(localStorage.getItem(CART_STORAGE_KEY) || '[]')
+    if (Array.isArray(value)) return { items: value.map(normalizeCartItem), completedCheckouts: [], revision: null }
+    if (!Array.isArray(value?.items)) return null
+    return { items: value.items.map(normalizeCartItem), completedCheckouts: value.completedCheckouts || [], revision: value.revision ?? null }
+  } catch {
+    return null
+  }
+}
+
+function loadBuyNowItem() {
+  try {
+    const item = JSON.parse(sessionStorage.getItem(BUY_NOW_KEY) || 'null')
+    return item ? normalizeCartItem(item) : null
+  } catch {
+    return null
+  }
+}
+
 export const useCartStore = defineStore('cart', {
   state: () => ({
-    items: loadCart()
+    ...(readCart() || { items: [], completedCheckouts: [], revision: null }),
+    buyNowItem: loadBuyNowItem(),
+    useStoredCart: true
   }),
 
   getters: {
-    /** 购物车商品总件数 */
     totalCount: (state) => state.items.reduce((sum, item) => sum + item.quantity, 0),
-    /** 已勾选商品 */
     checkedItems: (state) => state.items.filter((item) => item.checked),
-    /** 已勾选金额 */
     checkedAmount() {
       return this.checkedItems.reduce((sum, item) => sum + item.price * item.quantity, 0)
     }
   },
 
   actions: {
-    persist() {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(this.items))
+    syncFromStorage() {
+      if (!this.useStoredCart) return
+      const stored = readCart()
+      if (stored) this.$patch(stored)
     },
 
-    /**
-     * 加入购物车；同 SKU 累加数量，最多不超过库存。
-     */
+    updateCart(change) {
+      const update = () => {
+        this.syncFromStorage()
+        const previousItems = JSON.stringify(this.items)
+        change()
+        if (previousItems !== JSON.stringify(this.items)) this.revision = newCartRevision()
+        try {
+          localStorage.setItem(CART_STORAGE_KEY, JSON.stringify({
+            items: this.items,
+            completedCheckouts: this.completedCheckouts,
+            revision: this.revision
+          }))
+        } catch {
+          this.useStoredCart = false
+        }
+      }
+      const locks = globalThis.navigator?.locks
+      return locks ? locks.request(CART_STORAGE_KEY, update) : update()
+    },
+
     add(item) {
-      const existing = this.items.find((it) => it.skuId === item.skuId)
-      if (existing) {
-        existing.quantity = Math.min(existing.quantity + item.quantity, existing.stock || 999)
-        existing.checked = true
-      } else {
-        this.items.push({ ...item, checked: true })
-      }
-      this.persist()
+      return this.updateCart(() => {
+        const existing = this.items.find((it) => it.skuId === item.skuId)
+        if (existing) {
+          const quantity = Math.min(existing.quantity + item.quantity, item.stock ?? 999)
+          Object.assign(existing, item, { lineId: existing.lineId, quantity, checked: true })
+        } else {
+          this.items.push({ ...item, lineId: newCartRevision(), checked: true })
+        }
+      })
     },
 
-    /** 立即购买：仅保留该商品为勾选状态 */
-    setOnly(item) {
-      this.items.forEach((it) => { it.checked = false })
-      const existing = this.items.find((it) => it.skuId === item.skuId)
-      if (existing) {
-        existing.quantity = item.quantity
-        existing.checked = true
-      } else {
-        this.items.push({ ...item, checked: true })
+    setBuyNow(item) {
+      this.buyNowItem = { ...item, lineId: newCartRevision() }
+      try {
+        sessionStorage.setItem(BUY_NOW_KEY, JSON.stringify(this.buyNowItem))
+      } catch {
+        // 存储不可用时，本页仍可立即购买。
       }
-      this.persist()
+    },
+
+    clearBuyNow(item) {
+      if (this.buyNowItem !== item) return
+      this.buyNowItem = null
+      try {
+        sessionStorage.removeItem(BUY_NOW_KEY)
+      } catch {
+        // 当前购买项已从内存清除。
+      }
     },
 
     updateQuantity(skuId, quantity) {
-      const item = this.items.find((it) => it.skuId === skuId)
-      if (item) {
-        item.quantity = quantity
-        this.persist()
-      }
+      if (!Number.isInteger(quantity) || quantity < 1) return
+      return this.updateCart(() => {
+        const item = this.items.find((it) => it.skuId === skuId)
+        if (item) item.quantity = quantity
+      })
     },
 
     toggle(skuId, checked) {
-      const item = this.items.find((it) => it.skuId === skuId)
-      if (item) {
-        item.checked = checked
-        this.persist()
-      }
+      return this.updateCart(() => {
+        const item = this.items.find((it) => it.skuId === skuId)
+        if (item) item.checked = checked
+      })
     },
 
     toggleAll(checked) {
-      this.items.forEach((it) => { it.checked = checked })
-      this.persist()
+      return this.updateCart(() => {
+        this.items.forEach((item) => { item.checked = checked })
+      })
     },
 
     remove(skuId) {
-      this.items = this.items.filter((it) => it.skuId !== skuId)
-      this.persist()
+      return this.updateCart(() => {
+        this.items = this.items.filter((it) => it.skuId !== skuId)
+      })
     },
 
-    /** 下单成功后移除已购买商品 */
-    removeChecked() {
-      this.items = this.items.filter((it) => !it.checked)
-      this.persist()
+    removePurchased(requestId, items, checkoutLines) {
+      return this.updateCart(() => {
+        if (this.completedCheckouts.includes(requestId)) return
+        this.completedCheckouts = [...this.completedCheckouts, requestId].slice(-CHECKOUT_HISTORY_LIMIT)
+        const quantities = new Map(items.map(({ skuId, quantity }) => [skuId, quantity]))
+        const lines = new Map(checkoutLines.map(({ skuId, lineId }) => [skuId, lineId]))
+        this.items = this.items.filter(item => {
+          if (!quantities.has(item.skuId) || lines.get(item.skuId) !== item.lineId) return true
+          const remaining = item.quantity - quantities.get(item.skuId)
+          if (remaining <= 0) return false
+          item.quantity = remaining
+          return true
+        })
+      })
     }
   }
 })

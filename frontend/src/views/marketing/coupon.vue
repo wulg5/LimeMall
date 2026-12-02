@@ -26,7 +26,8 @@
                    @click="openDialog()">新建优惠券</el-button>
       </div>
 
-      <el-table v-loading="loading" :data="list">
+      <load-state v-if="listError" :error="listError" @retry="load" />
+      <el-table v-else v-loading="loading" :empty-text="loading ? '正在加载…' : '暂无符合条件的记录'" :data="list">
         <el-table-column prop="name" label="优惠券名称" min-width="200" />
         <el-table-column label="类型" width="100">
           <template #default="{ row }">
@@ -77,7 +78,7 @@
         </el-table-column>
       </el-table>
 
-      <div class="pagination-wrapper">
+      <div v-if="!listError" class="pagination-wrapper">
         <el-pagination background layout="total, prev, pager, next, sizes" :total="total"
                        v-model:current-page="query.pageNum" v-model:page-size="query.pageSize"
                        @current-change="load" @size-change="load" />
@@ -86,7 +87,7 @@
 
     <!-- 新增/编辑弹窗 -->
     <el-dialog v-model="dialogVisible" :title="form.id ? '编辑优惠券' : '新建优惠券'" width="520px" destroy-on-close>
-      <el-form ref="formRef" :model="form" :rules="rules" label-width="100px">
+      <el-form scroll-to-error ref="formRef" :model="form" :rules="rules" label-width="100px">
         <el-form-item label="优惠券名称" prop="name">
           <el-input v-model="form.name" maxlength="100" placeholder="如：新人专享 满100减10" />
         </el-form-item>
@@ -111,10 +112,11 @@
         <el-form-item label="每人限领" prop="perLimit">
           <el-input-number v-model="form.perLimit" :min="1" style="width: 180px" />
         </el-form-item>
-        <el-form-item label="积分兑换价">
-          <el-input-number v-model="form.pointsPrice" :min="0" :step="100" style="width: 180px" />
-          <span class="form-tip">0 表示不参与积分兑换（建议按 100 积分 = 1 元面额设置）</span>
+        <el-form-item v-if="form.type === 1" label="积分兑换">
+          <el-switch v-model="form.exchangeEnabled" />
+          <span class="form-tip">{{ form.exchangeEnabled ? `${Math.round((form.amount || 0) * 100)} 积分兑换` : '免费领取' }}</span>
         </el-form-item>
+        <el-form-item v-else label="领取方式">免费领取</el-form-item>
         <el-form-item label="有效期" prop="timeRange">
           <el-date-picker v-model="form.timeRange" type="datetimerange" range-separator="至"
                           start-placeholder="开始时间" end-placeholder="结束时间"
@@ -150,6 +152,7 @@
 </template>
 
 <script setup>
+import LoadState from '@/components/LoadState.vue'
 import { onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Plus, Refresh, Search } from '@element-plus/icons-vue'
@@ -159,7 +162,9 @@ import { COUPON_MEMBER_STATUS } from '@/utils/format'
 
 const userStore = useUserStore()
 
-const loading = ref(false)
+const loading = ref(true)
+const listError = ref(false)
+let loadVersion = 0
 const list = ref([])
 const total = ref(0)
 
@@ -176,7 +181,7 @@ const form = reactive({
   minAmount: 0,
   totalCount: 100,
   perLimit: 1,
-  pointsPrice: 0,
+  exchangeEnabled: false,
   timeRange: []
 })
 
@@ -200,7 +205,9 @@ const currentCoupon = ref(null)
 onMounted(load)
 
 async function load() {
+  const version = ++loadVersion
   loading.value = true
+  listError.value = false
   try {
     const data = await couponPage({
       pageNum: query.pageNum,
@@ -208,10 +215,13 @@ async function load() {
       name: query.name || undefined,
       status: query.status ?? undefined
     })
+    if (version !== loadVersion) return
     list.value = data.records
     total.value = data.total
+  } catch {
+    if (version === loadVersion) listError.value = true
   } finally {
-    loading.value = false
+    if (version === loadVersion) loading.value = false
   }
 }
 
@@ -237,7 +247,7 @@ function openDialog(row) {
         minAmount: Number(row.minAmount),
         totalCount: row.totalCount,
         perLimit: row.perLimit,
-        pointsPrice: row.pointsPrice || 0,
+        exchangeEnabled: row.type === 1 && row.pointsPrice > 0,
         timeRange: [row.startTime, row.endTime]
       }
     : {
@@ -248,14 +258,14 @@ function openDialog(row) {
         minAmount: 0,
         totalCount: 100,
         perLimit: 1,
-        pointsPrice: 0,
+        exchangeEnabled: false,
         timeRange: []
       })
   dialogVisible.value = true
 }
 
 async function handleSave() {
-  await formRef.value.validate()
+  if (!await formRef.value.validate().catch(() => false)) return
   saving.value = true
   try {
     const payload = {
@@ -266,7 +276,7 @@ async function handleSave() {
       minAmount: form.minAmount,
       totalCount: form.totalCount,
       perLimit: form.perLimit,
-      pointsPrice: form.pointsPrice || 0,
+      pointsPrice: form.type === 1 && form.exchangeEnabled ? 1 : 0,
       startTime: form.timeRange[0],
       endTime: form.timeRange[1]
     }

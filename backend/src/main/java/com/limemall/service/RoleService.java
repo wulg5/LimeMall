@@ -7,6 +7,7 @@ import com.limemall.entity.UmsAdminRole;
 import com.limemall.entity.UmsRole;
 import com.limemall.entity.UmsRoleMenu;
 import com.limemall.mapper.UmsAdminRoleMapper;
+import com.limemall.mapper.UmsChatSessionMapper;
 import com.limemall.mapper.UmsRoleMapper;
 import com.limemall.mapper.UmsRoleMenuMapper;
 import lombok.RequiredArgsConstructor;
@@ -28,6 +29,7 @@ public class RoleService {
     private final UmsRoleMapper roleMapper;
     private final UmsRoleMenuMapper roleMenuMapper;
     private final UmsAdminRoleMapper adminRoleMapper;
+    private final UmsChatSessionMapper chatSessionMapper;
 
     /** 全部角色列表（按排序降序） */
     public List<UmsRole> list() {
@@ -59,6 +61,9 @@ public class RoleService {
         if (existing == null) {
             throw new BusinessException("角色不存在");
         }
+        if (SUPER_ROLE_ID == dto.getId() && !Integer.valueOf(1).equals(dto.getStatus())) {
+            throw new BusinessException("超级管理员角色不允许禁用");
+        }
         existing.setName(dto.getName());
         existing.setDescription(dto.getDescription());
         existing.setSort(dto.getSort());
@@ -69,6 +74,7 @@ public class RoleService {
                     .eq(UmsRoleMenu::getRoleId, dto.getId()));
             saveMenus(dto.getId(), dto.getMenuIds());
         }
+        chatSessionMapper.releaseIneligibleSessions(null);
     }
 
     /** 删除角色：被管理员引用的角色不允许删除 */
@@ -106,6 +112,7 @@ public class RoleService {
         if (menuIds != null && !menuIds.isEmpty()) {
             saveMenus(roleId, menuIds);
         }
+        chatSessionMapper.releaseIneligibleSessions(null);
     }
 
     private void saveMenus(Long roleId, List<Long> menuIds) {

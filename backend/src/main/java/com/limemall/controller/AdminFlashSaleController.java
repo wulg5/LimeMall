@@ -3,6 +3,7 @@ package com.limemall.controller;
 import com.limemall.common.PageResult;
 import com.limemall.common.Result;
 import com.limemall.dto.FlashSaleSaveDTO;
+import com.limemall.entity.PmsSku;
 import com.limemall.entity.SmsFlashSale;
 import com.limemall.service.FlashSaleService;
 import io.swagger.v3.oas.annotations.Operation;
@@ -19,6 +20,8 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+
+import java.util.List;
 
 /**
  * 后台秒杀管理接口。
@@ -37,6 +40,23 @@ public class AdminFlashSaleController {
     public Result<PageResult<SmsFlashSale>> page(@RequestParam(defaultValue = "1") long pageNum,
                                                  @RequestParam(defaultValue = "10") long pageSize) {
         return Result.ok(flashSaleService.page(pageNum, pageSize));
+    }
+
+    @GetMapping("/products")
+    @PreAuthorize("hasAuthority('sms:flash:edit')")
+    @Operation(summary = "分页搜索秒杀活动可选商品")
+    public Result<PageResult<FlashSaleService.ProductOption>> products(
+            @RequestParam(defaultValue = "1") long pageNum,
+            @RequestParam(defaultValue = "20") long pageSize,
+            @RequestParam(required = false) String name) {
+        return Result.ok(flashSaleService.productOptions(pageNum, pageSize, name));
+    }
+
+    @GetMapping("/products/{id}/skus")
+    @PreAuthorize("hasAuthority('sms:flash:edit')")
+    @Operation(summary = "查询秒杀活动可选商品规格")
+    public Result<List<PmsSku>> skus(@PathVariable Long id) {
+        return Result.ok(flashSaleService.skuOptions(id));
     }
 
     @PostMapping

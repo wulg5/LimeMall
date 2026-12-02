@@ -1,6 +1,7 @@
 package com.limemall.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.limemall.common.BusinessException;
 import com.limemall.common.PageResult;
@@ -14,8 +15,10 @@ import com.limemall.mapper.SmsFlashSaleMapper;
 import com.limemall.vo.FlashSaleVO;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.util.StringUtils;
 
-import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.Collection;
 import java.util.List;
@@ -38,18 +41,49 @@ public class FlashSaleService {
 
     /** 后台分页 */
     public PageResult<SmsFlashSale> page(long pageNum, long pageSize) {
-        Page<SmsFlashSale> page = flashSaleMapper.selectPage(new Page<>(pageNum, pageSize),
-                new LambdaQueryWrapper<SmsFlashSale>().orderByDesc(SmsFlashSale::getId));
-        return PageResult.of(page, page.getRecords());
+        return PageResult.of(flashSaleMapper.selectAdminPage(new Page<>(pageNum, pageSize)));
+    }
+
+    public PageResult<ProductOption> productOptions(long pageNum, long pageSize, String name) {
+        Page<PmsProduct> page = productMapper.selectPage(new Page<>(pageNum, pageSize),
+                new LambdaQueryWrapper<PmsProduct>()
+                        .select(PmsProduct::getId, PmsProduct::getName)
+                        .like(StringUtils.hasText(name), PmsProduct::getName, name)
+                        .orderByDesc(PmsProduct::getId));
+        return PageResult.of(page, page.getRecords().stream()
+                .map(product -> new ProductOption(product.getId(), product.getName())).toList());
+    }
+
+    public List<PmsSku> skuOptions(Long productId) {
+        if (!productMapper.exists(new LambdaQueryWrapper<PmsProduct>().eq(PmsProduct::getId, productId))) {
+            throw new BusinessException("商品不存在或已删除");
+        }
+        return skuMapper.selectList(new LambdaQueryWrapper<PmsSku>()
+                .select(PmsSku::getId, PmsSku::getSpecs, PmsSku::getPrice, PmsSku::getStock)
+                .eq(PmsSku::getProductId, productId)
+                .orderByAsc(PmsSku::getId));
     }
 
     /** 新增/编辑 */
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public void save(FlashSaleSaveDTO dto) {
-        PmsSku sku = skuMapper.selectById(dto.getSkuId());
-        if (sku == null) {
+        PmsSku reference = skuMapper.selectOne(new LambdaQueryWrapper<PmsSku>()
+                .select(PmsSku::getProductId)
+                .eq(PmsSku::getId, dto.getSkuId()));
+        if (reference == null) {
             throw new BusinessException("SKU 不存在");
         }
-        if (dto.getFlashPrice().compareTo(sku.getPrice()) >= 0) {
+        // 与商品编辑和删除串行，持锁后重新读取规格和价格。
+        Long productId = reference.getProductId();
+        productMapper.lockById(productId);
+        PmsSku sku = skuMapper.selectById(dto.getSkuId());
+        if (sku == null || !productMapper.exists(new LambdaQueryWrapper<PmsProduct>().eq(PmsProduct::getId, productId))) {
+            throw new BusinessException("SKU 不存在或已删除");
+        }
+        if (dto.getProductId() != null && !productId.equals(dto.getProductId())) {
+            throw new BusinessException("所选 SKU 不属于该商品");
+        }
+        if (!Integer.valueOf(0).equals(dto.getStatus()) && dto.getFlashPrice().compareTo(sku.getPrice()) >= 0) {
             throw new BusinessException("秒杀价必须低于该 SKU 的当前售价");
         }
         if (!dto.getEndTime().isAfter(dto.getStartTime())) {
@@ -72,8 +106,18 @@ public class FlashSaleService {
         flash.setStatus(dto.getStatus());
         if (dto.getId() == null) {
             flashSaleMapper.insert(flash);
-        } else {
-            flashSaleMapper.updateById(flash);
+        } else if (flashSaleMapper.updateById(flash) == 0 && flashSaleMapper.selectById(dto.getId()) == null) {
+            throw new BusinessException("秒杀活动不存在或已删除");
+        }
+    }
+
+    /** 调用方持有商品行锁，并在删除 SKU 的同一事务内执行。 */
+    void disableForSkus(Collection<Long> skuIds) {
+        if (!skuIds.isEmpty()) {
+            flashSaleMapper.update(null, new LambdaUpdateWrapper<SmsFlashSale>()
+                    .in(SmsFlashSale::getSkuId, skuIds)
+                    .eq(SmsFlashSale::getStatus, 1)
+                    .set(SmsFlashSale::getStatus, 0));
         }
     }
 
@@ -122,39 +166,13 @@ public class FlashSaleService {
         if (skuIds == null || skuIds.isEmpty()) {
             return Map.of();
         }
-        LocalDateTime now = LocalDateTime.now();
-        return flashSaleMapper.selectList(new LambdaQueryWrapper<SmsFlashSale>()
-                        .in(SmsFlashSale::getSkuId, skuIds)
-                        .eq(SmsFlashSale::getStatus, 1)
-                        .le(SmsFlashSale::getStartTime, now)
-                        .ge(SmsFlashSale::getEndTime, now))
+        return flashSaleMapper.selectActiveDiscounts(LocalDateTime.now(), skuIds)
                 .stream().collect(Collectors.toMap(SmsFlashSale::getSkuId, Function.identity()));
     }
 
-    /** 商品 → 生效秒杀最低价（列表页展示） */
-    public Map<Long, BigDecimal> activeMinPriceByProduct() {
-        List<SmsFlashSale> flashes = activeFlashes();
-        if (flashes.isEmpty()) {
-            return Map.of();
-        }
-        Map<Long, PmsSku> skuMap = skuMapper.selectBatchIds(
-                        flashes.stream().map(SmsFlashSale::getSkuId).toList())
-                .stream().collect(Collectors.toMap(PmsSku::getId, Function.identity()));
-        return flashes.stream()
-                .filter(flash -> skuMap.containsKey(flash.getSkuId()))
-                .collect(Collectors.groupingBy(
-                        flash -> skuMap.get(flash.getSkuId()).getProductId(),
-                        Collectors.collectingAndThen(
-                                Collectors.minBy((a, b) -> a.getFlashPrice().compareTo(b.getFlashPrice())),
-                                optional -> optional.map(SmsFlashSale::getFlashPrice).orElse(null))));
+    private List<SmsFlashSale> activeFlashes() {
+        return flashSaleMapper.selectActiveDiscounts(LocalDateTime.now(), null);
     }
 
-    private List<SmsFlashSale> activeFlashes() {
-        LocalDateTime now = LocalDateTime.now();
-        return flashSaleMapper.selectList(new LambdaQueryWrapper<SmsFlashSale>()
-                .eq(SmsFlashSale::getStatus, 1)
-                .le(SmsFlashSale::getStartTime, now)
-                .ge(SmsFlashSale::getEndTime, now)
-                .orderByDesc(SmsFlashSale::getId));
-    }
+    public record ProductOption(Long id, String name) {}
 }

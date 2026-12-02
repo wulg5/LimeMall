@@ -1,6 +1,7 @@
 package com.limemall.entity;
 
 import com.baomidou.mybatisplus.annotation.IdType;
+import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.annotation.TableId;
 import com.baomidou.mybatisplus.annotation.TableLogic;
 import com.baomidou.mybatisplus.annotation.TableName;
@@ -41,6 +42,19 @@ public class PmsProduct {
 
     /** 展示价（取SKU最低价） */
     private BigDecimal price;
+
+    /** 商城列表中最低的有货规格当前价。 */
+    @TableField(exist = false)
+    private BigDecimal displayPrice;
+
+    @TableField(exist = false)
+    private BigDecimal flashPrice;
+
+    @TableField(exist = false)
+    private BigDecimal flashOriginalPrice;
+
+    @TableField(exist = false)
+    private LocalDateTime flashEndTime;
 
     /** 划线原价 */
     private BigDecimal originalPrice;
