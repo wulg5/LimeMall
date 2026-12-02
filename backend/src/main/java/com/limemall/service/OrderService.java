@@ -792,9 +792,11 @@ public class OrderService {
                 .stream().collect(Collectors.toMap(OmsOrderReturn::getOrderId, OmsOrderReturn::getStatus,
                         (latest, older) -> latest));
 
+        long serverTimeEpochMs = System.currentTimeMillis();
         return orders.stream().map(order -> {
             OrderVO vo = new OrderVO();
             BeanUtils.copyProperties(order, vo);
+            vo.setServerTimeEpochMs(serverTimeEpochMs);
             UmsMember member = memberMap.get(order.getMemberId());
             vo.setMemberNickname(member == null ? "" : member.getNickname());
             vo.setRefundStatus(refundStatuses.get(order.getId()));

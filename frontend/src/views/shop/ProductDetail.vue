@@ -30,9 +30,9 @@
         <p class="sub-title">{{ detail.subTitle }}</p>
 
         <div class="price-bar">
-          <span class="price">{{ money(selectedSku ? (selectedSku.flashPrice || selectedSku.price) : detail.price) }}</span>
+          <span class="price">{{ money(selectedSku ? skuPrice(selectedSku, nowTs) : detail.price) }}</span>
           <del v-if="detail.originalPrice">{{ money(detail.originalPrice) }}</del>
-          <span v-if="selectedSku && selectedSku.flashPrice" class="flash-badge">秒杀价</span>
+          <span v-if="selectedSku && hasFlashPrice(selectedSku, nowTs)" class="flash-badge">秒杀价</span>
           <span class="sales">已售 {{ detail.sales }} {{ detail.unit }}</span>
         </div>
 
@@ -50,8 +50,8 @@
                  class="sku-item" :class="{ active: selectedSkuId === sku.id }" :aria-pressed="selectedSkuId === sku.id"
                  @click="selectSku(sku)">
               <span>{{ specsToText(sku.specs) }}</span>
-              <b>{{ money(sku.flashPrice || sku.price) }}</b>
-              <em v-if="sku.flashPrice" class="sku-flash">秒杀</em>
+              <b>{{ money(skuPrice(sku, nowTs)) }}</b>
+              <em v-if="hasFlashPrice(sku, nowTs)" class="sku-flash">秒杀</em>
               <span v-if="sku.stock <= 0">缺货</span>
             </button>
           </div>
@@ -59,7 +59,8 @@
 
         <div class="quantity-row">
           <span class="label">数量</span>
-          <el-input-number v-model="quantity" aria-label="购买数量" :min="1" :max="maxQuantity" :disabled="!selectedSku || selectedSku.stock <= 0" />
+          <el-input-number v-model="quantity" aria-label="购买数量" :min="1" :max="maxQuantity"
+                           :precision="0" :value-on-clear="1" :disabled="!selectedSku || selectedSku.stock <= 0" />
           <span class="stock-text">库存 {{ selectedSku ? selectedSku.stock : 0 }} {{ detail.unit }}</span>
         </div>
 
@@ -118,7 +119,7 @@
 <script setup>
 import LoadState from '@/components/LoadState.vue'
 import ProductImage from '@/components/ProductImage.vue'
-import { computed, ref, watch } from 'vue'
+import { computed, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { ShoppingCart } from '@element-plus/icons-vue'
@@ -126,12 +127,20 @@ import { getProductComments, getProductDetail } from '@/api/portal'
 import { useCartStore } from '@/stores/cart'
 import { money, specsToText } from '@/utils/format'
 import { isDemoProductPhoto } from '@/utils/productImages'
-import { cheapestAvailableSku } from '@/utils/sku'
+import { cheapestAvailableSku, hasFlashPrice, skuPrice } from '@/utils/sku'
+import { createServerClock } from '@/utils/serverClock'
 import LevelBadge from '@/components/LevelBadge.vue'
 
 const route = useRoute()
 const router = useRouter()
 const cartStore = useCartStore()
+const clock = createServerClock()
+const nowTs = ref(clock.now())
+let timer
+onMounted(() => {
+  timer = window.setInterval(() => { nowTs.value = clock.now() }, 1000)
+})
+onBeforeUnmount(() => window.clearInterval(timer))
 
 const detail = ref(null)
 const detailLoading = ref(true)
@@ -180,11 +189,13 @@ watch([() => route.params.id, () => route.query.skuId, detailRetry], async ([id,
   try {
     const product = await getProductDetail(id)
     if (!active) return
+    clock.sync(product.serverTimeEpochMs)
+    nowTs.value = clock.now()
     detail.value = product
     currentPic.value = product.mainPic
     const skus = product.skus || []
     const selected = skus.find((sku) => String(sku.id) === skuId)
-      || cheapestAvailableSku(skus) || skus[0]
+      || cheapestAvailableSku(skus, nowTs.value) || skus[0]
     selectedSkuId.value = selected?.id ?? null
     loadComments()
   } catch {
@@ -231,15 +242,19 @@ async function addToCart(buyNow) {
     ElMessage.warning('请选择商品规格')
     return
   }
+  if (!Number.isInteger(quantity.value) || quantity.value < 1 || quantity.value > selectedSku.value.stock) {
+    ElMessage.warning('请选择库存范围内的整数数量')
+    return
+  }
   const item = {
     skuId: selectedSku.value.id,
     productId: detail.value.id,
     name: detail.value.name,
     pic: selectedSku.value.pic || detail.value.mainPic,
     specs: specsToText(selectedSku.value.specs),
-    price: Number(selectedSku.value.flashPrice || selectedSku.value.price),
+    price: skuPrice(selectedSku.value, clock.now()),
     stock: selectedSku.value.stock,
-    quantity: Math.min(quantity.value, selectedSku.value.stock)
+    quantity: quantity.value
   }
   if (buyNow) {
     cartStore.setBuyNow(item)

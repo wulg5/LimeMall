@@ -130,12 +130,18 @@ const form = reactive({
 })
 
 const rules = {
-  receiverName: [{ required: true, message: '请输入收货人姓名', trigger: 'blur' }],
+  receiverName: [
+    { required: true, message: '请输入收货人姓名', trigger: 'blur' },
+    { max: 64, message: '收货人姓名不能超过 64 个字符', trigger: 'blur' }
+  ],
   receiverPhone: [
     { required: true, message: '请输入手机号', trigger: 'blur' },
     { pattern: /^1[3-9]\d{9}$/, message: '手机号格式不正确', trigger: 'blur' }
   ],
-  receiverAddress: [{ required: true, message: '请输入收货地址', trigger: 'blur' }]
+  receiverAddress: [
+    { required: true, message: '请输入收货地址', trigger: 'blur' },
+    { max: 255, message: '收货地址不能超过 255 个字符', trigger: 'blur' }
+  ]
 }
 
 const quoteItems = computed(() => new Map(quote.value?.items.map(item => [item.skuId, item])))

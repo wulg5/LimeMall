@@ -141,6 +141,7 @@ const skuLoading = ref(false)
 const skuError = ref(false)
 let skuVersion = 0
 let requestedSkuId = null
+let editVersion = 0
 const form = reactive({})
 const rules = {
   productId: [{ required: true, message: '请选择商品', trigger: 'change' }],
@@ -176,6 +177,7 @@ async function load() {
 }
 
 function openDialog(row) {
+  editVersion++
   products.value = []
   productTotal.value = 0
   productLoading.value = false
@@ -250,8 +252,10 @@ async function loadSkus(productId) {
 
 async function handleSave() {
   if (saving.value || skuLoading.value) return
+  const version = editVersion
   if (!await formRef.value.validate().catch(() => false)) return
-  if (saving.value || skuLoading.value || !skus.value.some(sku => sku.id === form.skuId)) return
+  if (version !== editVersion || !dialogVisible.value || saving.value || skuLoading.value
+      || !skus.value.some(sku => sku.id === form.skuId)) return
   saving.value = true
   try {
     const payload = {
@@ -267,7 +271,7 @@ async function handleSave() {
     }
     await (form.id ? flashUpdate(payload) : flashCreate(payload))
     ElMessage.success('保存成功')
-    dialogVisible.value = false
+    if (version === editVersion) dialogVisible.value = false
     load()
   } finally {
     saving.value = false

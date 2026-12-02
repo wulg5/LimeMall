@@ -60,13 +60,19 @@
     </el-dialog>
 
     <!-- 分配权限弹窗 -->
-    <el-dialog v-model="assignVisible" :title="`分配权限 · ${currentRole?.name || ''}`" width="520px" destroy-on-close>
-      <el-tree ref="treeRef" :data="menuTreeData" node-key="id" show-checkbox default-expand-all
-               :props="{ label: 'name', children: 'children' }" :default-checked-keys="checkedKeys"
-               class="menu-tree" />
+    <el-dialog v-model="assignVisible" :title="`分配权限 · ${currentRole?.name || ''}`" width="520px" destroy-on-close
+               :close-on-click-modal="!assignSaving" :close-on-press-escape="!assignSaving" :show-close="!assignSaving">
+      <load-state v-if="!assignReady" :loading="assignLoading" :error="assignError"
+                  message="权限加载失败。" @retry="openAssign(currentRole)" />
+      <template v-else>
+        <p>页面访问和按钮操作权限可分别勾选。</p>
+        <el-tree ref="treeRef" v-loading="assignSaving" :data="menuTreeData" node-key="id"
+                 show-checkbox check-strictly default-expand-all :default-checked-keys="checkedKeys"
+                 :props="{ label: 'name', children: 'children' }" class="menu-tree" />
+      </template>
       <template #footer>
-        <el-button @click="assignVisible = false">取消</el-button>
-        <el-button type="primary" :loading="assignSaving" @click="handleAssign">保存权限</el-button>
+        <el-button :disabled="assignSaving" @click="assignVisible = false">取消</el-button>
+        <el-button type="primary" :disabled="!assignReady" :loading="assignSaving" @click="handleAssign">保存权限</el-button>
       </template>
     </el-dialog>
   </div>
@@ -74,7 +80,7 @@
 
 <script setup>
 import LoadState from '@/components/LoadState.vue'
-import { nextTick, onMounted, reactive, ref } from 'vue'
+import { onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus } from '@element-plus/icons-vue'
 import { useUserStore } from '@/stores/user'
@@ -101,6 +107,10 @@ const rules = {
 
 const assignVisible = ref(false)
 const assignSaving = ref(false)
+const assignLoading = ref(false)
+const assignReady = ref(false)
+const assignError = ref(false)
+let assignVersion = 0
 const treeRef = ref()
 const menuTreeData = ref([])
 const checkedKeys = ref([])
@@ -147,28 +157,33 @@ async function handleSave() {
 }
 
 async function openAssign(row) {
+  if (assignSaving.value) return
+  const version = ++assignVersion
   currentRole.value = row
+  assignReady.value = false
+  assignError.value = false
+  assignLoading.value = true
   assignVisible.value = true
-  const [menus, menuIds] = await Promise.all([menuTree(), roleMenuIds(row.id)])
-  menuTreeData.value = menus
-  // 仅回显叶子节点，父节点由树组件自动联动
-  const allIds = new Set()
-  const collect = (nodes) => nodes.forEach((node) => {
-    if (!node.children || !node.children.length) allIds.add(node.id)
-    else collect(node.children)
-  })
-  collect(menus)
-  checkedKeys.value = menuIds.filter((id) => allIds.has(id))
-  await nextTick()
-  treeRef.value?.setCheckedKeys(checkedKeys.value)
+  try {
+    const [menus, menuIds] = await Promise.all([menuTree(), roleMenuIds(row.id)])
+    if (version !== assignVersion || !assignVisible.value) return
+    menuTreeData.value = menus
+    checkedKeys.value = menuIds
+    assignReady.value = true
+  } catch {
+    if (version === assignVersion) assignError.value = true
+  } finally {
+    if (version === assignVersion) assignLoading.value = false
+  }
 }
 
 async function handleAssign() {
+  const tree = treeRef.value
+  if (!assignVisible.value || !assignReady.value || assignSaving.value || !tree) return
   assignSaving.value = true
   try {
-    const checked = treeRef.value.getCheckedKeys()
-    const halfChecked = treeRef.value.getHalfCheckedKeys()
-    const menuIds = [...checked, ...halfChecked]
+    const hiddenIds = checkedKeys.value.filter(id => !tree.getNode(id))
+    const menuIds = [...tree.getCheckedKeys(), ...hiddenIds]
     await roleAssignMenus(currentRole.value.id, menuIds)
     ElMessage.success('权限分配成功，相关账号重新登录后生效')
     assignVisible.value = false

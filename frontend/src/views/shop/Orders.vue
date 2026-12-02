@@ -29,7 +29,7 @@
 
         <div class="order-footer">
           <div class="amount-info">
-            实付金额：<b>{{ money(order.payAmount) }}</b>
+            {{ order.payTime ? '实付金额' : '应付金额' }}：<b>{{ money(order.payAmount) }}</b>
             <span v-if="order.status === 0" class="pay-tip">{{ remainText(order) }}</span>
           </div>
           <div class="order-actions">
@@ -126,12 +126,12 @@
 import LoadState from '@/components/LoadState.vue'
 import ProductImage from '@/components/ProductImage.vue'
 import { onBeforeUnmount, onMounted, ref } from 'vue'
-import dayjs from 'dayjs'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   cancelOrder, getMyOrderDetail, getMyOrders, payOrder, receiveOrder, refundOrder, submitComments
 } from '@/api/portal'
 import { isRefundActive, money, ORDER_STATUS, RETURN_STATUS, specsToText } from '@/utils/format'
+import { createServerClock } from '@/utils/serverClock'
 
 
 const activeTab = ref('all')
@@ -144,7 +144,8 @@ const detailLoading = ref(false)
 const detail = ref(null)
 let latestDetailRequest = 0
 
-const nowTs = ref(Date.now())
+const clock = createServerClock()
+const nowTs = ref(clock.now())
 let tickTimer = null
 let lastPendingRefresh = Date.now()
 const loadingOrders = ref(true)
@@ -161,18 +162,19 @@ onBeforeUnmount(() => {
 })
 
 function tick() {
-  nowTs.value = Date.now()
-  if (document.hidden || loadingOrders.value || nowTs.value - lastPendingRefresh < 5_000) return
+  nowTs.value = clock.now()
+  const tickTime = Date.now()
+  if (document.hidden || loadingOrders.value || tickTime - lastPendingRefresh < 5_000) return
   if (list.value.some(order => order.status === 0)) {
-    lastPendingRefresh = nowTs.value
+    lastPendingRefresh = tickTime
     load().catch(() => {})
   }
 }
 
 /** 待付款订单剩余支付时间文案 */
 function remainText(order) {
-  if (!order.paymentDeadline) return ''
-  const remain = dayjs(order.paymentDeadline).valueOf() - nowTs.value
+  if (!order.paymentDeadlineEpochMs) return ''
+  const remain = order.paymentDeadlineEpochMs - nowTs.value
   if (remain <= 0) {
     return '已超时，系统即将自动关闭订单'
   }
@@ -184,8 +186,7 @@ function remainText(order) {
 function canApplyRefund(order) {
   if (isRefundActive(order.refundStatus)) return false
   if (order.status === 1 || order.status === 2) return true
-  return order.status === 3 && order.returnDeadline
-    && dayjs(order.returnDeadline).valueOf() > nowTs.value
+  return order.status === 3 && order.returnDeadlineEpochMs > nowTs.value
 }
 
 async function load() {
@@ -199,6 +200,14 @@ async function load() {
       status: activeTab.value === 'all' ? undefined : Number(activeTab.value)
     })
     if (request !== latestListRequest) return
+    clock.sync(data.records[0]?.serverTimeEpochMs)
+    nowTs.value = clock.now()
+    const lastPage = Math.max(1, Math.ceil(data.total / pageSize.value))
+    if (pageNum.value > lastPage) {
+      pageNum.value = lastPage
+      await load()
+      return
+    }
     list.value = data.records
     total.value = data.total
   } catch {

@@ -8,6 +8,7 @@ import jakarta.validation.constraints.NotEmpty;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Pattern;
 import lombok.Data;
+import org.hibernate.validator.constraints.CodePointLength;
 
 import java.math.BigDecimal;
 import java.util.List;
@@ -23,12 +24,14 @@ public class OrderCreateDTO {
     private List<@NotNull @Valid Item> items;
 
     @NotBlank(message = "请填写收货人姓名")
+    @CodePointLength(max = 64, message = "收货人姓名不能超过 64 个字符")
     private String receiverName;
 
     @NotBlank(message = "请填写收货人电话")
     private String receiverPhone;
 
     @NotBlank(message = "请填写收货地址")
+    @CodePointLength(max = 255, message = "收货地址不能超过 255 个字符")
     private String receiverAddress;
 
     private String note;

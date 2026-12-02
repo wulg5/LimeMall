@@ -13,6 +13,8 @@ import java.util.List;
 @Data
 public class ProductDetailVO {
 
+    private long serverTimeEpochMs;
+
     private Long id;
 
     private String name;

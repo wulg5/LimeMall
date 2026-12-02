@@ -67,12 +67,14 @@ async function quickAdd() {
   adding.value = true
   try {
     const detail = await getProductDetail(props.product.id)
-    const sku = cheapestAvailableSku(detail.skus || [])
+    const now = detail.serverTimeEpochMs || Date.now()
+    const sku = cheapestAvailableSku(detail.skus || [], now)
     if (!sku) {
       ElMessage.warning('该商品暂时缺货')
       return
     }
-    if (skuPrice(sku) !== currentPrice.value) {
+    const price = skuPrice(sku, now)
+    if (price !== currentPrice.value) {
       ElMessage.warning('商品价格已变化，请在详情页确认规格和价格')
       await router.push({ path: `/shop/product/${detail.id}`, query: { skuId: String(sku.id) } })
       return
@@ -83,7 +85,7 @@ async function quickAdd() {
       name: detail.name,
       pic: sku.pic || detail.mainPic,
       specs: specsToText(sku.specs),
-      price: skuPrice(sku),
+      price,
       stock: sku.stock,
       quantity: 1
     })

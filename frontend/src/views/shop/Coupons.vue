@@ -33,6 +33,7 @@
             <div class="coupon-remain">剩余 {{ coupon.remaining }} 张</div>
           </div>
           <el-button class="receive-btn" :disabled="coupon.received || coupon.remaining <= 0"
+                     :loading="receiving.has(coupon.id)"
                      @click="handleReceive(coupon)">
             {{ coupon.received ? '已领取' : coupon.remaining <= 0 ? '已领完' : '立即领取' }}
           </el-button>
@@ -89,6 +90,7 @@ const available = ref([])
 const mine = ref([])
 const loading = ref(false)
 const couponError = ref(false)
+const receiving = ref(new Set())
 let version = 0
 
 watch([activeTab, () => shopStore.token], ([tab, token]) => {
@@ -131,9 +133,15 @@ async function handleReceive(coupon) {
     goLogin()
     return
   }
-  await receiveCoupon(coupon.id)
-  ElMessage.success('领取成功，可在「我的优惠券」中查看')
-  if (shopStore.token) await loadCoupons(activeTab.value)
+  if (receiving.value.has(coupon.id)) return
+  receiving.value.add(coupon.id)
+  try {
+    await receiveCoupon(coupon.id)
+    ElMessage.success('领取成功，可在「我的优惠券」中查看')
+    if (shopStore.token) await loadCoupons(activeTab.value)
+  } finally {
+    receiving.value.delete(coupon.id)
+  }
 }
 </script>
 

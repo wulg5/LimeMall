@@ -1,5 +1,7 @@
 package com.limemall.service;
 
+import com.limemall.common.BusinessTime;
+
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -162,12 +164,14 @@ public class ProductService {
             com.limemall.entity.SmsFlashSale flash = flashMap.get(sku.getId());
             if (flash != null) {
                 sku.setFlashPrice(flash.getFlashPrice());
+                sku.setFlashEndEpochMs(BusinessTime.toEpochMillis(flash.getEndTime()));
             }
         });
         vo.setSkus(skus);
         ProductRatingVO rating = commentService.ratingOf(id);
         vo.setAvgRating(rating.getAvgRating());
         vo.setCommentCount(rating.getCommentCount());
+        vo.setServerTimeEpochMs(System.currentTimeMillis());
         return vo;
     }
 

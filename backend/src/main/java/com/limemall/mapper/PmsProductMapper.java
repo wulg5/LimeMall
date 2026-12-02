@@ -35,7 +35,7 @@ public interface PmsProductMapper extends BaseMapper<PmsProduct> {
                            ORDER BY COALESCE(f.flash_price, s.price), f.flash_price IS NULL, s.id) AS price_rank
                 FROM pms_sku s
                 LEFT JOIN sms_flash_sale f ON f.sku_id = s.id AND f.status = 1
-                    AND f.start_time &lt;= #{now} AND f.end_time &gt;= #{now} AND f.flash_price &lt; s.price
+                    AND f.start_time &lt;= #{now} AND f.end_time &gt; #{now} AND f.flash_price &lt; s.price
                 WHERE s.stock &gt; 0
             ) priced ON priced.product_id = p.id AND priced.price_rank = 1
             ${ew.customSqlSegment}

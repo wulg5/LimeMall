@@ -60,7 +60,7 @@
             <span class="offer-label">{{ item.flash ? '秒杀' : '省 ' + item.save + ' 元' }}</span>
             <h3>{{ item.name }}</h3>
             <div class="deal-price"><strong>{{ money(item.price) }}</strong><del v-if="item.originalPrice > item.price">{{ money(item.originalPrice) }}</del></div>
-            <span v-if="item.flash" class="deal-time">结束时间 {{ dayjs(item.endTime).format('MM-DD HH:mm') }}</span>
+            <span v-if="item.flash" class="deal-time">结束时间 {{ dayjs(item.endEpochMs).format('MM-DD HH:mm') }}</span>
           </div>
           <span class="deal-cta">去选购 <el-icon><ArrowRight /></el-icon></span>
         </router-link>
@@ -118,6 +118,7 @@ import { ArrowRight, Apple, Box, Cpu, Goods, Grid, Lightning, MagicStick } from 
 import dayjs from 'dayjs'
 import { getBanners, getExchangeCoupons, getFlashSales, getHome, getNotices } from '@/api/portal'
 import { money } from '@/utils/format'
+import { createServerClock } from '@/utils/serverClock'
 import { PRODUCT_PLACEHOLDER, productImageSource } from '@/utils/productImages'
 import ProductCard from '@/components/ProductCard.vue'
 import ProductImage from '@/components/ProductImage.vue'
@@ -132,7 +133,8 @@ const banners = ref([])
 const activeBanner = ref(0)
 const loading = ref(true)
 const homeError = ref(false)
-const nowTs = ref(Date.now())
+const clock = createServerClock()
+const nowTs = ref(clock.now())
 const categoryIcons = [Cpu, Goods, Apple, MagicStick, Box]
 let timer
 
@@ -156,15 +158,15 @@ const bannerAccent = computed(() => {
   }
 })
 const activeDeals = computed(() => flashSales.value
-  .filter(flash => dayjs(flash.endTime).valueOf() > nowTs.value)
+  .filter(flash => flash.endEpochMs > nowTs.value)
   .slice(0, 4))
 const nextPriceExpiry = computed(() => {
   const endTimes = [
-    ...flashSales.value.map(flash => flash.endTime),
-    ...hotProducts.value.map(product => product.flashEndTime),
-    ...newProducts.value.map(product => product.flashEndTime)
+    ...flashSales.value.map(flash => flash.endEpochMs),
+    ...hotProducts.value.map(product => product.flashEndEpochMs),
+    ...newProducts.value.map(product => product.flashEndEpochMs)
   ]
-  return Math.min(...endTimes.filter(Boolean).map(time => dayjs(time).valueOf()).filter(Number.isFinite))
+  return Math.min(...endTimes.filter(Number.isFinite))
 })
 const pricingExpired = computed(() => nowTs.value >= nextPriceExpiry.value)
 
@@ -179,7 +181,7 @@ const dealItems = computed(() => {
       pic: flash.mainPic,
       price: Number(flash.flashPrice),
       originalPrice: Number(flash.originalPrice),
-      endTime: flash.endTime
+      endEpochMs: flash.endEpochMs
     }))
   }
   return [...hotProducts.value]
@@ -198,7 +200,7 @@ const dealItems = computed(() => {
 })
 
 const dealCountdown = computed(() => {
-  const end = Math.min(...activeDeals.value.map(flash => dayjs(flash.endTime).valueOf()))
+  const end = Math.min(...activeDeals.value.map(flash => flash.endEpochMs))
   const seconds = Math.max(0, Math.floor((end - nowTs.value) / 1000))
   return [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
     .map(value => String(value).padStart(2, '0')).join(':')
@@ -222,11 +224,12 @@ async function loadPricing() {
     categories.value = home.value?.categories || []
     hotProducts.value = home.value?.hotProducts || []
     newProducts.value = home.value?.newProducts || []
+    clock.sync(home.value?.serverTimeEpochMs)
   } else {
     homeError.value = true
   }
   flashSales.value = flash.status === 'fulfilled' ? flash.value || [] : []
-  nowTs.value = Date.now()
+  nowTs.value = clock.now()
   loading.value = false
 }
 
@@ -245,7 +248,7 @@ async function loadHome() {
 onMounted(() => {
   loadHome()
   timer = window.setInterval(() => {
-    nowTs.value = Date.now()
+    nowTs.value = clock.now()
     if (pricingExpired.value && !loading.value && !homeError.value) loadPricing()
   }, 1000)
 })

@@ -83,7 +83,7 @@ public class FlashSaleService {
         if (dto.getProductId() != null && !productId.equals(dto.getProductId())) {
             throw new BusinessException("所选 SKU 不属于该商品");
         }
-        if (dto.getFlashPrice().compareTo(sku.getPrice()) >= 0) {
+        if (!Integer.valueOf(0).equals(dto.getStatus()) && dto.getFlashPrice().compareTo(sku.getPrice()) >= 0) {
             throw new BusinessException("秒杀价必须低于该 SKU 的当前售价");
         }
         if (!dto.getEndTime().isAfter(dto.getStartTime())) {

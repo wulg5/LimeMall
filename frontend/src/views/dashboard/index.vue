@@ -84,7 +84,7 @@
       <el-table :data="latestOrders">
         <el-table-column prop="orderSn" label="订单号" min-width="190" />
         <el-table-column prop="nickname" label="会员" width="140" />
-        <el-table-column label="实付金额" width="130">
+        <el-table-column label="应付金额" width="130">
           <template #default="{ row }">{{ money(row.payAmount) }}</template>
         </el-table-column>
         <el-table-column label="状态" width="110">

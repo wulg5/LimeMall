@@ -63,7 +63,7 @@
             <div class="row-stack"><span>{{ row.memberNickname || '—' }}</span><small>{{ row.receiverName }} {{ row.receiverPhone }}</small></div>
           </template>
         </el-table-column>
-        <el-table-column label="实付金额" width="115" align="right">
+        <el-table-column label="应付金额" width="115" align="right">
           <template #default="{ row }"><span class="amount">{{ money(row.payAmount) }}</span></template>
         </el-table-column>
         <el-table-column label="状态 / 售后" min-width="138">
@@ -123,7 +123,9 @@
             <el-descriptions-item label="商品总额">{{ money(detail.totalAmount) }}</el-descriptions-item>
             <el-descriptions-item label="优惠抵扣">-{{ money(detail.couponAmount) }}</el-descriptions-item>
             <el-descriptions-item label="运费">{{ money(detail.freightAmount) }}</el-descriptions-item>
-            <el-descriptions-item label="实付金额"><b class="amount">{{ money(detail.payAmount) }}</b></el-descriptions-item>
+            <el-descriptions-item :label="detail.payTime ? '实付金额' : '应付金额'">
+              <b class="amount">{{ money(detail.payAmount) }}</b>
+            </el-descriptions-item>
             <el-descriptions-item label="下单时间">{{ detail.createTime }}</el-descriptions-item>
             <el-descriptions-item label="支付时间">{{ detail.payTime || '-' }}</el-descriptions-item>
             <el-descriptions-item v-if="detail.deliveryTime" label="发货时间">{{ detail.deliveryTime }}</el-descriptions-item>
@@ -247,7 +249,10 @@ const deliverFormRef = ref()
 const deliverForm = reactive({ id: null, logisticsCompany: '', logisticsSn: '' })
 const deliverRules = {
   logisticsCompany: [{ required: true, message: '请选择物流公司', trigger: 'change' }],
-  logisticsSn: [{ required: true, message: '请输入物流单号', trigger: 'blur' }]
+  logisticsSn: [
+    { required: true, message: '请输入物流单号', trigger: 'blur' },
+    { max: 64, message: '物流单号不能超过 64 个字符', trigger: 'blur' }
+  ]
 }
 
 /** 状态步骤条：0待付款→1待发货→2已发货→3已完成；已关闭不在流程内 */

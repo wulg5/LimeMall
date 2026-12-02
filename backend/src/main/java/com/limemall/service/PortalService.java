@@ -58,6 +58,7 @@ public class PortalService {
                 .collect(Collectors.toMap(PmsBrand::getId, PmsBrand::getName));
         vo.setHotProducts(hot.stream().map(p -> toVO(p, categoryNames, brandNames)).toList());
         vo.setNewProducts(newest.stream().map(p -> toVO(p, categoryNames, brandNames)).toList());
+        vo.setServerTimeEpochMs(System.currentTimeMillis());
         return vo;
     }
 
