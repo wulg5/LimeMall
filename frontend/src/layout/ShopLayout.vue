@@ -201,6 +201,7 @@ async function handleCommand(command) {
 .shop-nav a.active { border-bottom-color: var(--action); }
 .shop-main { flex: 1; width: 100%; max-width: var(--shop-width); min-width: 0; margin: 0 auto; padding: 21px var(--space-page) 58px; }
 .shop-footer { padding: 24px 0 32px; background: var(--paper); border-top: 1px solid var(--line); color: var(--muted); }
+.footer-inner { text-align: center; }
 .footer-inner strong { color: var(--pine); }
 @media (max-width: 920px) {
   .user-chip :deep(.level-badge), .user-chip .member-name { display: none; }
