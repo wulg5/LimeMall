@@ -73,8 +73,7 @@
     <!-- 页脚 -->
     <footer class="shop-footer">
       <div class="footer-inner">
-        <span><strong>青柠商城 LimeMall</strong>　软件工程课程设计作品</span>
-        <span><a href="/img/demo-products/SOURCES.html">商品图片来源</a><router-link to="/admin/login">管理端</router-link></span>
+        <strong>青柠商城 LimeMall</strong>
       </div>
     </footer>
 
@@ -202,9 +201,7 @@ async function handleCommand(command) {
 .shop-nav a.active { border-bottom-color: var(--action); }
 .shop-main { flex: 1; width: 100%; max-width: var(--shop-width); min-width: 0; margin: 0 auto; padding: 21px var(--space-page) 58px; }
 .shop-footer { padding: 24px 0 32px; background: var(--paper); border-top: 1px solid var(--line); color: var(--muted); }
-.footer-inner { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; }
 .footer-inner strong { color: var(--pine); }
-.footer-inner a { margin-left: 13px; }
 @media (max-width: 920px) {
   .user-chip :deep(.level-badge), .user-chip .member-name { display: none; }
   .header-inner { grid-template-columns: max-content minmax(170px, 1fr) max-content; }
